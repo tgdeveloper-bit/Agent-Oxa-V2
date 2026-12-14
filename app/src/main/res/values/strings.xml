@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Agent Oxa</string>
+    <string name="accessibility_description">আপনার বাংলা নির্দেশ অনুযায়ী স্ক্রিন পড়ে ধাপে ধাপে কাজ করতে Agent Oxa এই অনুমতি ব্যবহার করে। সংবেদনশীল কাজের আগে এটি আপনার অনুমতি চাইবে।</string>
+</resources>

@@ -1,0 +1,241 @@
+package com.agentoxa.app
+
+import android.content.Context
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+/**
+ * The loop that makes Oxa an agent rather than a remote control:
+ * look at the screen, ask the brain for one action, check it against the
+ * safety rules, do it, look again. Repeats until the goal is done, the user
+ * stops it, or it needs the user's answer.
+ */
+object AgentEngine {
+
+    val isRunning = mutableStateOf(false)
+    val statusBn = mutableStateOf("আমি প্রস্তুত। বাংলায় আপনার কাজটি বলুন।")
+    val log = mutableStateListOf<String>()
+    val pendingQuestionBn = mutableStateOf<String?>(null)
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private var job: Job? = null
+    private var answerDeferred: CompletableDeferred<String>? = null
+
+    private const val MAX_STEPS = 40
+
+    fun start(context: Context, goalBn: String) {
+        val goal = goalBn.trim()
+        if (goal.isEmpty() || isRunning.value) return
+        val service = OxaAccessibilityService.instance
+        if (service == null) {
+            report("আগে Accessibility অনুমতি চালু করুন, তারপর আবার বলুন।")
+            return
+        }
+        val settings = SettingsStore.load(context)
+        if (settings.endpoints.isEmpty()) {
+            report("আগে সেটিংসে আপনার প্রক্সি সার্ভারের ঠিকানা বসিয়ে সেভ করুন।")
+            return
+        }
+        Speech.init(context)
+        isRunning.value = true
+        job = scope.launch {
+            try {
+                runLoop(settings, service, goal)
+            } catch (e: CancellationException) {
+                // stop() already reported the reason.
+            } catch (e: Exception) {
+                report("দুঃখিত, কাজটি থেমে গেছে: ${e.message ?: "অজানা সমস্যা"}")
+            } finally {
+                isRunning.value = false
+                pendingQuestionBn.value = null
+                service.hideOverlay()
+            }
+        }
+    }
+
+    fun stop(reasonBn: String) {
+        if (!isRunning.value) return
+        job?.cancel()
+        answerDeferred?.cancel()
+        isRunning.value = false
+        pendingQuestionBn.value = null
+        OxaAccessibilityService.instance?.hideOverlay()
+        Speech.stop()
+        report(reasonBn)
+    }
+
+    fun answerQuestion(answerBn: String) {
+        val answer = answerBn.trim()
+        if (answer.isEmpty()) return
+        pendingQuestionBn.value = null
+        answerDeferred?.complete(answer)
+    }
+
+    private suspend fun runLoop(
+        settings: OxaSettings,
+        service: OxaAccessibilityService,
+        goalBn: String
+    ) {
+        val history = mutableListOf<String>()
+        var userAnswer: String? = null
+        var lastFingerprint = ""
+        var sameScreenCount = 0
+        var lastActionKey = ""
+        var repeatedActionCount = 0
+
+        report("ঠিক আছে, কাজ শুরু করছি: $goalBn")
+        service.showStatus("Oxa কাজ করছে…")
+
+        for (step in 1..MAX_STEPS) {
+            delay(650) // let the previous screen settle
+            val snapshot = service.snapshot()
+
+            if (snapshot.fingerprint == lastFingerprint) {
+                sameScreenCount++
+            } else {
+                sameScreenCount = 0
+                lastFingerprint = snapshot.fingerprint
+            }
+            if (sameScreenCount >= 4) {
+                report("স্ক্রিন বদলাচ্ছে না, তাই আমি থেমে গেলাম। আপনি দেখে আবার বলুন।")
+                return
+            }
+
+            val action = BrainClient.nextAction(
+                settings, goalBn, history, snapshot, userAnswer
+            )
+            userAnswer = null
+
+            val actionKey = action.describeForHistory() + "@" + snapshot.fingerprint
+            if (actionKey == lastActionKey) repeatedActionCount++ else {
+                repeatedActionCount = 0
+                lastActionKey = actionKey
+            }
+            if (repeatedActionCount >= 2) {
+                report("একই কাজ বারবার হচ্ছে, তাই থেমে গেলাম। অন্যভাবে বলে দেখুন।")
+                return
+            }
+
+            if (action.say.isNotBlank()) {
+                report(action.say)
+                service.showStatus(action.say)
+            }
+
+            when (action.action) {
+                "done" -> {
+                    report(action.say.ifBlank { "কাজটি শেষ হয়েছে।" })
+                    return
+                }
+                "fail" -> {
+                    report(action.say.ifBlank { "দুঃখিত, কাজটি করা যায়নি।" })
+                    return
+                }
+                "ask_user" -> {
+                    val question = action.question.ifBlank {
+                        action.say.ifBlank { "আপনার সাহায্য দরকার।" }
+                    }
+                    report(question)
+                    service.showStatus(question)
+                    pendingQuestionBn.value = question
+                    val deferred = CompletableDeferred<String>()
+                    answerDeferred = deferred
+                    userAnswer = deferred.await()
+                    history += "user answered a question"
+                    continue
+                }
+            }
+
+            val confirmation = Safety.confirmationReason(action, snapshot)
+            if (confirmation != null) {
+                report(confirmation)
+                val approved = service.askConfirmation(confirmation)
+                if (!approved) {
+                    report("ঠিক আছে, আমি থেমে গেলাম।")
+                    return
+                }
+                history += "user approved: ${action.describeForHistory()}"
+            }
+
+            val outcome = execute(service, snapshot, action)
+            history += "${action.describeForHistory()} -> $outcome"
+            log.add(0, "ধাপ $step: ${action.describeForHistory()} ($outcome)")
+            trimLog()
+        }
+        report("অনেক ধাপ হয়ে গেছে, তাই থামলাম। কাজটি আবার ছোট করে বলুন।")
+    }
+
+    private suspend fun execute(
+        service: OxaAccessibilityService,
+        snapshot: ScreenSnapshot,
+        action: AgentAction
+    ): String = when (action.action) {
+        "tap_node" -> {
+            val node = snapshot.nodes.firstOrNull { it.id == action.nodeId }
+            if (node == null) "node not found"
+            else if (service.tapRelative(node.centreX, node.centreY)) "tapped"
+            else "tap failed"
+        }
+        "tap_text" -> {
+            val node = snapshot.findByText(action.text)
+            if (node == null) "text not found: ${action.text}"
+            else if (service.tapRelative(node.centreX, node.centreY)) "tapped"
+            else "tap failed"
+        }
+        "tap_xy" -> {
+            if (service.tapRelative(action.x ?: 500, action.y ?: 500)) "tapped"
+            else "tap failed"
+        }
+        "long_press_xy" -> {
+            if (service.tapRelative(action.x ?: 500, action.y ?: 500, longPress = true)) {
+                "long pressed"
+            } else "long press failed"
+        }
+        "type_text" -> {
+            val field = snapshot.nodes.firstOrNull { it.editable }
+            when {
+                Safety.isSecretField(field) ->
+                    "refused: secret field"
+                Safety.looksLikeSecretText(action.text) ->
+                    "refused: looks like a code"
+                service.typeText(action.text) -> "typed"
+                else -> "no editable field"
+            }
+        }
+        "scroll", "swipe" -> {
+            val direction = action.direction.ifBlank { "down" }
+            if (service.swipe(direction)) "swiped $direction" else "swipe failed"
+        }
+        "back", "home", "recents" -> {
+            if (service.global(action.action)) action.action else "global action failed"
+        }
+        "open_app" -> {
+            if (service.openApp(action.appName, action.packageName)) {
+                "opened ${action.appName}"
+            } else "app not found: ${action.appName}"
+        }
+        "wait" -> {
+            delay(action.waitMs.coerceIn(300, 10_000))
+            "waited"
+        }
+        else -> "unsupported"
+    }
+
+    private fun report(messageBn: String) {
+        statusBn.value = messageBn
+        log.add(0, messageBn)
+        trimLog()
+        Speech.speakBengali(messageBn)
+    }
+
+    private fun trimLog() {
+        while (log.size > 80) log.removeAt(log.lastIndex)
+    }
+}
