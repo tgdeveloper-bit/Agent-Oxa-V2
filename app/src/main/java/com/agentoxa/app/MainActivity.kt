@@ -28,6 +28,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
@@ -44,6 +46,9 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.agentoxa.app.living.FigureColour
+import com.agentoxa.app.living.LivingPermissions
+import com.agentoxa.app.living.LivingPrefs
 import kotlinx.coroutines.delay
 
 class MainActivity : ComponentActivity() {
@@ -84,6 +89,13 @@ private fun OxaScreen() {
     var apiKey by remember { mutableStateOf(initial.apiKey) }
     var savedNote by remember { mutableStateOf("") }
     var accessibilityOn by remember { mutableStateOf(OxaAccessibilityService.isConnected) }
+    var livingPermissions by remember { mutableStateOf(LivingPrefs.load(context)) }
+
+    fun updateLiving(updated: LivingPermissions) {
+        livingPermissions = updated
+        LivingPrefs.save(context, updated)
+        OxaAccessibilityService.instance?.applyLivingPermissions(updated)
+    }
 
     LaunchedEffect(Unit) {
         while (true) {
@@ -174,6 +186,162 @@ private fun OxaScreen() {
                     }
                     Text(
                         "সেটিংসে Agent Oxa খুঁজে চালু করুন। এটি ছাড়া আমি স্ক্রিন দেখতে বা চাপ দিতে পারব না।",
+                        fontSize = 13.sp,
+                        color = Color(0xFFC9C4E8)
+                    )
+                }
+            }
+        }
+
+        Card(
+            colors = CardDefaults.cardColors(containerColor = Color(0xFF1B2342)),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text("জীবন্ত Oxa", fontSize = 19.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    "ছোট্ট stick figure-টা স্ক্রিনে হাঁটবে, icon-এর উপর উঠবে, " +
+                        "আপনার টাইপিং দেখে প্রতিক্রিয়া দেবে। এখন সে কোনো কাজ করবে না, " +
+                        "শুধু বাঁচবে। টাইপ করা লেখা সে পড়ে না, শুধু গতি বোঝে।",
+                    fontSize = 13.sp,
+                    color = Color(0xFFC9C4E8)
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("স্ক্রিনে দেখা যাবে")
+                    Switch(
+                        checked = livingPermissions.overlayEnabled,
+                        onCheckedChange = {
+                            updateLiving(livingPermissions.copy(overlayEnabled = it))
+                        }
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("টাইপিং দেখে প্রতিক্রিয়া")
+                    Switch(
+                        checked = livingPermissions.observeTypingEnabled,
+                        onCheckedChange = {
+                            updateLiving(livingPermissions.copy(observeTypingEnabled = it))
+                        }
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("নিজে নিজে ঘুরে বেড়াবে")
+                    Switch(
+                        checked = livingPermissions.wanderEnabled,
+                        onCheckedChange = {
+                            updateLiving(livingPermissions.copy(wanderEnabled = it))
+                        }
+                    )
+                }
+                Text("ওর স্বভাব", fontWeight = FontWeight.Bold)
+                Text("দুষ্টুমি", fontSize = 13.sp)
+                Slider(
+                    value = livingPermissions.personality.playfulness,
+                    onValueChange = {
+                        updateLiving(
+                            livingPermissions.copy(
+                                personality = livingPermissions.personality
+                                    .copy(playfulness = it)
+                            )
+                        )
+                    }
+                )
+                Text("লজ্জা", fontSize = 13.sp)
+                Slider(
+                    value = livingPermissions.personality.shyness,
+                    onValueChange = {
+                        updateLiving(
+                            livingPermissions.copy(
+                                personality = livingPermissions.personality
+                                    .copy(shyness = it)
+                            )
+                        )
+                    }
+                )
+                Text("কৌতূহল", fontSize = 13.sp)
+                Slider(
+                    value = livingPermissions.personality.curiosityTrait,
+                    onValueChange = {
+                        updateLiving(
+                            livingPermissions.copy(
+                                personality = livingPermissions.personality
+                                    .copy(curiosityTrait = it)
+                            )
+                        )
+                    }
+                )
+                Text("আকার", fontSize = 13.sp)
+                Slider(
+                    value = livingPermissions.appearance.sizeScale,
+                    onValueChange = {
+                        updateLiving(
+                            livingPermissions.copy(
+                                appearance = livingPermissions.appearance
+                                    .copy(sizeScale = it)
+                            )
+                        )
+                    },
+                    valueRange = 0.7f..1.4f
+                )
+                Text("রং", fontSize = 13.sp)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    for (colour in FigureColour.values()) {
+                        OutlinedButton(
+                            onClick = {
+                                updateLiving(
+                                    livingPermissions.copy(
+                                        appearance = livingPermissions.appearance
+                                            .copy(colour = colour)
+                                    )
+                                )
+                            }
+                        ) {
+                            Text(
+                                if (livingPermissions.appearance.colour == colour) {
+                                    "✓ " + colour.bengaliName
+                                } else {
+                                    colour.bengaliName
+                                },
+                                fontSize = 11.sp
+                            )
+                        }
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("নড়াচড়ার ছাপ (trails)")
+                    Switch(
+                        checked = livingPermissions.appearance.motionTrails,
+                        onCheckedChange = {
+                            updateLiving(
+                                livingPermissions.copy(
+                                    appearance = livingPermissions.appearance
+                                        .copy(motionTrails = it)
+                                )
+                            )
+                        }
+                    )
+                }
+                if (!accessibilityOn) {
+                    Text(
+                        "ওকে দেখতে Accessibility অনুমতি চালু থাকতে হবে।",
                         fontSize = 13.sp,
                         color = Color(0xFFC9C4E8)
                     )

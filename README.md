@@ -62,3 +62,21 @@ phone. Then:
 Oxa cannot unlock the phone, use biometrics, enter secrets, solve CAPTCHAs,
 or enter protected banking screens. Some apps block accessibility control.
 It needs internet for the brain.
+
+## Living stick figure (Version 1)
+
+A small orange hollow-head stick figure lives on the screen: joint rig
+with procedural, generated motion (37 behaviours: walk/run/dance/yawn/
+sneeze/celebrate/sulk/peek/push/hang/swing/roll/crawl/tiptoe/stumble/
+wake-up/hide/follow-finger and more, none of them recorded clips),
+secondary motion (head lag, arm pendulum, squash), gravity/balance/
+fall/hang-pendulum physics, drag/fling/poke, an accessibility element
+map treated as platforms/edges to stand, sit, hang and climb on
+(keyboard area avoided), and a local instinct brain with personality
+traits, circadian energy, habit spots, multi-step self plans, memory
+reflection and affection that chooses behaviour. Colour, size,
+personality sliders and motion trails are editable in settings.
+He reacts to typing speed/counts only — typed content and passwords
+are never read or stored. Version 1 does not click, type, open apps or
+perform tasks. Toggles (overlay / typing reaction / wandering) are in
+the app under "জীবন্ত Oxa"; he cannot change his own permissions.

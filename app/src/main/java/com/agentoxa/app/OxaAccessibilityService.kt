@@ -18,6 +18,10 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.agentoxa.app.living.LivingOverlay
+import com.agentoxa.app.living.LivingPermissions
+import com.agentoxa.app.living.LivingPrefs
+import com.agentoxa.app.living.WorldMap
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
@@ -36,15 +40,40 @@ class OxaAccessibilityService : AccessibilityService() {
     private var overlayStatus: TextView? = null
     private var confirmationView: LinearLayout? = null
 
+    /** The living stick figure (version 1: body + world awareness). */
+    private var living: LivingOverlay? = null
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
         Speech.init(this)
+        living = LivingOverlay(this) { WorldMap.fromSnapshot(snapshot()) }
+        living?.start()
     }
 
+    fun applyLivingPermissions(permissions: LivingPermissions) {
+        LivingPrefs.save(this, permissions)
+        living?.applyPermissions(permissions)
+    }
+
+    fun livingPermissions(): LivingPermissions =
+        living?.permissions ?: LivingPrefs.load(this)
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // The engine polls a fresh snapshot each step; events only need to
-        // keep the service considered active by the system.
+        // The task engine polls a fresh snapshot each step. For the
+        // living figure we only forward activity signals: typing counts
+        // and timing, never typed content and never passwords.
+        val figure = living ?: return
+        when (event?.eventType) {
+            AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> {
+                val source = event.source
+                if (source?.isPassword == true) return
+                val changed = event.addedCount + event.removedCount
+                figure.onUserTyping(if (changed > 0) changed else 1)
+            }
+            AccessibilityEvent.TYPE_VIEW_CLICKED,
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> figure.onUserActivity()
+        }
     }
 
     override fun onInterrupt() {
@@ -52,6 +81,8 @@ class OxaAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        living?.stop()
+        living = null
         hideOverlay()
         if (instance === this) instance = null
         super.onDestroy()
