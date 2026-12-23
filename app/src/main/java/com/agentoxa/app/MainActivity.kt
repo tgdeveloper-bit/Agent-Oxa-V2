@@ -85,13 +85,9 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun OxaScreen() {
     val context = LocalContext.current
-    val initial = remember { SettingsStore.load(context) }
 
     var command by remember { mutableStateOf("") }
     var answer by remember { mutableStateOf("") }
-    var endpoints by remember { mutableStateOf(initial.endpoints.joinToString("\n")) }
-    var model by remember { mutableStateOf(initial.model) }
-    var apiKey by remember { mutableStateOf(initial.apiKey) }
     var savedNote by remember { mutableStateOf("") }
     var accessibilityOn by remember { mutableStateOf(OxaAccessibilityService.isConnected) }
     var livingPermissions by remember { mutableStateOf(LivingPrefs.load(context)) }
@@ -104,13 +100,15 @@ private fun OxaScreen() {
     var brainEnabled by remember { mutableStateOf(initialBrain.brainEnabled) }
     var brainSpeech by remember { mutableStateOf(initialBrain.speechEnabled) }
     var brainVision by remember { mutableStateOf(initialBrain.visionEnabled) }
+    var brainTap by remember { mutableStateOf(initialBrain.tapEnabled) }
     var brainNote by remember { mutableStateOf("") }
     val uiScope = rememberCoroutineScope()
 
     fun persistBrainSettings(
         enabled: Boolean = brainEnabled,
         speech: Boolean = brainSpeech,
-        vision: Boolean = brainVision
+        vision: Boolean = brainVision,
+        tap: Boolean = brainTap
     ) {
         BrainSettingsStore.saveUserSettings(
             context,
@@ -118,7 +116,8 @@ private fun OxaScreen() {
             brainCode,
             enabled,
             speech,
-            vision
+            vision,
+            tap
         )
         OxaAccessibilityService.instance?.refreshBrainSettings()
     }
@@ -237,8 +236,8 @@ private fun OxaScreen() {
                 Text("জীবন্ত Oxa", fontSize = 19.sp, fontWeight = FontWeight.Bold)
                 Text(
                     "ছোট্ট stick figure-টা স্ক্রিনে হাঁটবে, icon-এর উপর উঠবে, " +
-                        "আপনার টাইপিং দেখে প্রতিক্রিয়া দেবে। এখন সে কোনো কাজ করবে না, " +
-                        "শুধু বাঁচবে। টাইপ করা লেখা সে পড়ে না, শুধু গতি বোঝে।",
+                        "কৌতূহলে হাত বাড়িয়ে ছুঁয়ে দেখবে, আপনার টাইপিং দেখে " +
+                        "প্রতিক্রিয়া দেবে। টাইপ করা লেখা সে পড়ে না, শুধু গতি বোঝে।",
                     fontSize = 13.sp,
                     color = Color(0xFFC9C4E8)
                 )
@@ -374,6 +373,8 @@ private fun OxaScreen() {
                     color = Color(0xFFC9C4E8)
                 )
                 Text(BrainLinkStatus.statusBn.value, fontWeight = FontWeight.SemiBold)
+                Text(BrainLinkStatus.lastThinkBn.value, fontSize = 13.sp)
+                Text(BrainLinkStatus.lastTapBn.value, fontSize = 13.sp)
                 OutlinedTextField(
                     value = brainUrl,
                     onValueChange = { brainUrl = it },
@@ -482,7 +483,7 @@ private fun OxaScreen() {
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Text("চোখে দেখা (vision)")
+                    Text("চোখ (eyes / vision)")
                     Switch(
                         checked = brainVision,
                         onCheckedChange = {
@@ -492,9 +493,39 @@ private fun OxaScreen() {
                     )
                 }
                 Text(
-                    "Vision এখন শুধু সুইচটাই আছে — এই সংস্করণে কোনো ছবি " +
-                        "(screenshot) সার্ভারে পাঠানো হয় না। ঠিকানা https:// " +
-                        "হতে হবে; http:// হলে Android আটকে দিতে পারে।",
+                    "চোখ চালু থাকলে সার্ভার চাইলে Oxa স্ক্রিনের লেখা/বোতামের " +
+                        "তালিকা (accessibility scan) সার্ভারে পাঠাবে, যাতে ও বুঝতে " +
+                        "পারে স্ক্রিনে কী আছে। পাসওয়ার্ড বা আপনার টাইপ করা লেখা " +
+                        "কখনো পাঠানো হয় না। ছবি (screenshot) শুধু সার্ভার বিশেষভাবে " +
+                        "চাইলে, খুব কমই পাঠানো হবে। বন্ধ করলে ও অন্ধের মতো শুধু " +
+                        "নিজের বুদ্ধিতে ঘুরবে।",
+                    fontSize = 13.sp,
+                    color = Color(0xFFC9C4E8)
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("নিরাপদ জায়গায় হাত দিয়ে চাপ (tap)")
+                    Switch(
+                        checked = brainTap,
+                        onCheckedChange = {
+                            brainTap = it
+                            persistBrainSettings(tap = it)
+                        }
+                    )
+                }
+                Text(
+                    "সতর্কতা: চালু থাকলে সার্ভার বললে Oxa হেঁটে গিয়ে হাত বাড়িয়ে " +
+                        "নিরাপদ বোতামে চাপ দিতে পারবে (মিনিটে সর্বোচ্চ ৩ বার)। " +
+                        "পাসওয়ার্ড, পেমেন্ট/ব্যাংক, মুছে ফেলা, পাঠানো, কল, কেনা, " +
+                        "নিশ্চিত করা বা সেটিংস-নিরাপত্তা জাতীয় জায়গায় ও কখনোই " +
+                        "চাপ দেবে না — ফোন নিজে যাচাই করে আটকে দেবে।",
+                    fontSize = 13.sp,
+                    color = Color(0xFFFFD166)
+                )
+                Text(
+                    "ঠিকানা https:// হতে হবে; http:// হলে Android আটকে দিতে পারে।",
                     fontSize = 13.sp,
                     color = Color(0xFFC9C4E8)
                 )
@@ -572,46 +603,16 @@ private fun OxaScreen() {
         ) {
             Column(
                 modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text("কাজের মস্তিষ্কের সেটিংস (প্রক্সি)", fontSize = 19.sp, fontWeight = FontWeight.Bold)
+                Text("প্রক্সি সেটিংস আর নেই", fontSize = 17.sp, fontWeight = FontWeight.Bold)
                 Text(
-                    "আপনার Groq প্রক্সি সার্ভারের ঠিকানা প্রতি লাইনে একটি করে বসান (সর্বোচ্চ ৬টি)। চাবিটি শুধু এই ফোনেই সুরক্ষিতভাবে থাকবে।",
+                    "আগের প্রক্সি সার্ভারের ঠিকানা/মডেল/API চাবি বসানোর জায়গা " +
+                        "তুলে দেওয়া হয়েছে। এখন সব ভাবনা শুধু উপরের মূল brain " +
+                        "server-এই হয় — ওখানে জোড়া দিলেই Oxa চলবে।",
                     fontSize = 13.sp,
                     color = Color(0xFFC9C4E8)
                 )
-                OutlinedTextField(
-                    value = endpoints,
-                    onValueChange = { endpoints = it },
-                    label = { Text("প্রক্সি সার্ভারের ঠিকানা") },
-                    placeholder = { Text("https://your-proxy.example.com") },
-                    minLines = 3,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = model,
-                    onValueChange = { model = it },
-                    label = { Text("মডেলের নাম") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = apiKey,
-                    onValueChange = { apiKey = it },
-                    label = { Text("API চাবি (যদি লাগে)") },
-                    singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Button(
-                    onClick = {
-                        SettingsStore.save(context, endpoints, model, apiKey)
-                        savedNote = "সেটিংস সেভ হয়েছে।"
-                    },
-                    modifier = Modifier.fillMaxWidth()
-                ) { Text("সেটিংস সেভ করুন") }
                 if (savedNote.isNotBlank()) Text(savedNote, color = Color(0xFF22D3EE))
             }
         }

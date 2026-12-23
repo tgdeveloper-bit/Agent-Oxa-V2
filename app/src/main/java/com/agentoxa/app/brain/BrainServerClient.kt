@@ -20,8 +20,9 @@ class BrainServerException(
  * Talks to Mr Dulal's brain server. Pairing code goes in once at
  * register; after that only the device tokens are used, stored encrypted
  * by [BrainSettingsStore]. A 401 triggers exactly one refresh and one
- * retry. Nothing here can click, type or open apps — think returns an
- * intent for the living figure, and that is all.
+ * retry. Endpoints: think (continuous), scan (accessibility tree, when
+ * the server asks), see (rare screenshot fallback), interactions
+ * (aggregated counts). Tap decisions stay on the phone (TapSafety).
  */
 class BrainServerClient(context: Context) {
 
@@ -101,12 +102,95 @@ class BrainServerClient(context: Context) {
     }
 
     /**
-     * One think round-trip: POST /v1/brain/think. Refreshes the access
-     * token first if it is locally expired, and once more on a 401.
-     * Throws [BrainServerException] on any failure; the caller backs off
-     * and the local reflex brain keeps the figure alive meanwhile.
+     * One think round-trip: POST /v1/brain/think. Throws
+     * [BrainServerException] on any failure; the caller backs off and
+     * the local reflex brain keeps the figure alive meanwhile.
      */
     suspend fun think(situation: SituationSnapshot): BrainIntent {
+        val response = authenticatedPost(
+            "/v1/brain/think",
+            BrainProtocol.buildSituationJson(situation),
+            readTimeoutMs = 25_000
+        )
+        return BrainProtocol.parseIntent(response)
+            ?: throw BrainServerException("সার্ভারের ভাবনা বোঝা যায়নি।")
+    }
+
+    /**
+     * POST /v1/scan with the accessibility-tree summary the server asked
+     * for (request_scan). Returns the follow-up intent if the server
+     * sent one, or null for a plain acknowledgement.
+     */
+    suspend fun scan(
+        snapshot: ScanSnapshot,
+        reason: String?,
+        screenWidth: Int,
+        screenHeight: Int
+    ): BrainIntent? {
+        val response = authenticatedPost(
+            "/v1/scan",
+            BrainProtocol.buildScanJson(
+                reason = reason,
+                foregroundApp = snapshot.foregroundApp,
+                appPackage = snapshot.appPackage,
+                screenWidth = screenWidth,
+                screenHeight = screenHeight,
+                truncated = snapshot.truncated,
+                elements = snapshot.elements
+            ),
+            readTimeoutMs = 25_000
+        )
+        // Server replies with an ack, not an intent; parse defensively.
+        return BrainProtocol.parseIntent(response)
+    }
+
+    /**
+     * POST /v1/brain/see with one downscaled JPEG. Rare fallback only:
+     * called solely when the server sent request_screenshot=true and the
+     * eyes/vision toggle is on.
+     */
+    suspend fun see(
+        jpegBase64: String,
+        situation: SituationSnapshot,
+        visionEnabled: Boolean
+    ): BrainIntent? {
+        if (!visionEnabled) {
+            // Never send a screenshot with the eyes toggle off; the
+            // server would 403 and the owner said no.
+            throw BrainServerException("চোখের সুইচ বন্ধ, ছবি পাঠানো হয়নি।")
+        }
+        val response = authenticatedPost(
+            "/v1/brain/see",
+            BrainProtocol.buildSeeJson(
+                jpegBase64 = jpegBase64,
+                permissionGranted = true,
+                visionEnabled = true,
+                situation = situation.copy(visionEnabled = true)
+            ),
+            readTimeoutMs = 30_000
+        )
+        return BrainProtocol.parseIntent(response)
+    }
+
+    /** POST /v1/interactions: exact events, typing counts only. */
+    suspend fun sendInteractions(events: List<InteractionEvent>) {
+        if (events.isEmpty()) return
+        authenticatedPost(
+            "/v1/interactions",
+            BrainProtocol.buildInteractionsJson(events),
+            readTimeoutMs = 15_000
+        )
+    }
+
+    /**
+     * Authenticated POST with the shared token dance: refresh first if
+     * locally expired, exactly one refresh + one retry on a 401.
+     */
+    private suspend fun authenticatedPost(
+        path: String,
+        body: String,
+        readTimeoutMs: Int
+    ): String {
         var settings = BrainSettingsStore.load(appContext)
         if (!settings.isPaired) {
             throw BrainServerException("সার্ভার মস্তিষ্কে এখনো জোড়া দেওয়া হয়নি।")
@@ -117,22 +201,20 @@ class BrainServerClient(context: Context) {
             refreshTokens(staleAccessToken = null)
             settings = BrainSettingsStore.load(appContext)
         }
-        val body = BrainProtocol.buildSituationJson(situation)
         var (code, response) = postJson(
-            BrainProtocol.endpointUrl(settings.baseUrl, "/v1/brain/think"),
+            BrainProtocol.endpointUrl(settings.baseUrl, path),
             body,
             bearerToken = settings.accessToken,
-            readTimeoutMs = 25_000
+            readTimeoutMs = readTimeoutMs
         )
         if (code == 401) {
-            // Exactly one refresh, exactly one retry.
             refreshTokens(staleAccessToken = settings.accessToken)
             val refreshed = BrainSettingsStore.load(appContext)
             val retry = postJson(
-                BrainProtocol.endpointUrl(refreshed.baseUrl, "/v1/brain/think"),
+                BrainProtocol.endpointUrl(refreshed.baseUrl, path),
                 body,
                 bearerToken = refreshed.accessToken,
-                readTimeoutMs = 25_000
+                readTimeoutMs = readTimeoutMs
             )
             code = retry.first
             response = retry.second
@@ -142,13 +224,13 @@ class BrainServerClient(context: Context) {
                 when (code) {
                     401 -> "সার্ভার এই ফোনকে আর চিনছে না। আবার জোড়া দিন।"
                     429 -> "সার্ভার এখন ব্যস্ত। নিজের বুদ্ধিতে চলছে।"
+                    404 -> "সার্ভারে এই সুবিধা এখনো নেই (HTTP 404)। নিজের বুদ্ধিতে চলছে।"
                     else -> "সার্ভার মস্তিষ্ক উত্তর দেয়নি (HTTP $code)।"
                 },
                 code
             )
         }
-        return BrainProtocol.parseIntent(response)
-            ?: throw BrainServerException("সার্ভারের ভাবনা বোঝা যায়নি।")
+        return response
     }
 
     /** POST /v1/auth/refresh; clears the pairing if the server refuses. */

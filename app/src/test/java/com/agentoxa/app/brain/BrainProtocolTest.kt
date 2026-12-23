@@ -152,9 +152,19 @@ class BrainProtocolTest {
         typingCharsWindow = 42,
         typingSpeedNorm = 0.8f,
         timeIso = "2026-12-23T13:00:00+06:00",
-        foregroundApp = "com.example.app",
+        foregroundApp = "Example",
         visibleElements = elements,
-        recentBehaviours = recent
+        recentBehaviours = recent,
+        foregroundAppPackage = "com.example.app",
+        posture = "sitting",
+        fallen = false,
+        stillSeconds = 42f,
+        sittingSeconds = 30f,
+        screenWidth = 1080,
+        screenHeight = 2400,
+        allowTap = true,
+        visionEnabled = true,
+        speechesLastHour = 1
     )
 
     @Test
@@ -163,8 +173,17 @@ class BrainProtocolTest {
         val parsed = BrainProtocol.parseJsonObject(json)
         assertEquals("calm", parsed?.get("mood"))
         assertEquals("fast", parsed?.get("typing_activity"))
-        assertEquals(42.0, (parsed?.get("typing_chars_window") as Number).toDouble(), 0.0)
-        assertEquals("com.example.app", parsed?.get("foreground_app"))
+        assertEquals("Example", parsed?.get("foreground_app"))
+        assertEquals("com.example.app", parsed?.get("foreground_app_package"))
+        assertEquals("sitting", parsed?.get("posture"))
+        assertEquals(false, parsed?.get("fallen"))
+        assertEquals(42.0, (parsed?.get("still_seconds") as Number).toDouble(), 0.0)
+        assertEquals(30.0, (parsed?.get("sitting_seconds") as Number).toDouble(), 0.0)
+        assertEquals(1080.0, (parsed?.get("screen_width") as Number).toDouble(), 0.0)
+        assertEquals(2400.0, (parsed?.get("screen_height") as Number).toDouble(), 0.0)
+        assertEquals(true, parsed?.get("allow_tap"))
+        assertEquals(true, parsed?.get("vision_enabled"))
+        assertEquals(1.0, (parsed?.get("speeches_last_hour") as Number).toDouble(), 0.0)
         val elements = parsed?.get("visible_elements") as List<*>
         assertEquals(1, elements.size)
         val first = elements[0] as Map<*, *>
@@ -209,6 +228,48 @@ class BrainProtocolTest {
         assertEquals("co\"de", BrainProtocol.parseJsonObject(register)?.get("pairing_code"))
         val refresh = BrainProtocol.buildRefreshJson("tok\\en")
         assertEquals("tok\\en", BrainProtocol.parseJsonObject(refresh)?.get("refresh_token"))
+    }
+
+    @Test
+    fun parsesV2IntentFieldsAndRespectsTapAllowedFalse() {
+        val blocked = BrainProtocol.parseIntent(
+            """{"behaviour":"tap","target":"Photos","emotion":"curious",""" +
+                """"speech":null,"goal":"tap Photos","tap":{"label":"Photos","x":540,"y":600},""" +
+                """"request_scan":true,"scan_reason":"stale_scan",""" +
+                """"request_screenshot":false,"screenshot_reason":null,""" +
+                """"safety":{"tap_allowed":false,"blocked_reason":"allow_tap_off"},""" +
+                """"prompt_version":"2.0.0","source":"llm","reason":"r",""" +
+                """"scan_used":true,"scan_age_seconds":12.0,"rate_limited":true}"""
+        )
+        assertEquals("tap", blocked?.behaviour)
+        assertNull(blocked?.tap)
+        assertEquals(false, blocked?.tapAllowed)
+        assertEquals("allow_tap_off", blocked?.blockedReason)
+        assertEquals("stale_scan", blocked?.scanReason)
+        assertEquals("2.0.0", blocked?.promptVersion)
+        assertEquals("llm", blocked?.source)
+        assertEquals(true, blocked?.rateLimited)
+        assertEquals("tap Photos", blocked?.goal)
+
+        val allowed = BrainProtocol.parseIntent(
+            """{"behaviour":"explore","target":"Photos","emotion":"curious",""" +
+                """"tap":{"label":"Photos","x":540,"y":600},""" +
+                """"safety":{"tap_allowed":true,"blocked_reason":null},""" +
+                """"prompt_version":"2.0.0","source":"reflex","rate_limited":false}"""
+        )
+        assertEquals("explore", allowed?.behaviour)
+        assertEquals(540.0, allowed?.tap?.x)
+        assertEquals(true, allowed?.tapAllowed)
+
+        for (name in listOf("explore", "wander", "get_up", "tap")) {
+            assertTrue(name, name in BrainProtocol.ALLOWED_BEHAVIOURS)
+            assertEquals(
+                name,
+                BrainProtocol.parseIntent(
+                    """{"behaviour":"$name","emotion":"calm"}"""
+                )?.behaviour
+            )
+        }
     }
 
     // ------------------------------------------------------------- scheduling

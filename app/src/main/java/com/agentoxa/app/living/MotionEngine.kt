@@ -13,7 +13,7 @@ enum class Behaviour {
     // parameters + noise each frame, never a recorded clip.
     DANCE, YAWN, SNEEZE, SHIVER, CELEBRATE, SULK, PEEK, PUSH,
     HANG, SWING, ROLL, CRAWL, TIPTOE, STUMBLE, WAKE_UP, LIE_DOWN,
-    HIDE, FOLLOW_FINGER, POKE_REACT, SIT_DANGLE, BALANCE
+    HIDE, FOLLOW_FINGER, POKE_REACT, SIT_DANGLE, BALANCE, EXPLORE, WANDER
 }
 
 /**
@@ -136,6 +136,8 @@ class MotionEngine(figureHeight: Float) {
             Behaviour.POKE_REACT -> pokeReacting(feet, input)
             Behaviour.SIT_DANGLE -> sitDangling(feet, input)
             Behaviour.BALANCE -> balancing(feet, input)
+            Behaviour.EXPLORE -> lookingAround(feet, input)
+            Behaviour.WANDER -> locomotion(feet, input, speedFactor)
             Behaviour.IDLE -> idle(feet, input)
         }
 

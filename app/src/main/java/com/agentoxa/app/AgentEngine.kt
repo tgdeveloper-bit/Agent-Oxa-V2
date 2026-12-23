@@ -13,10 +13,12 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
- * The loop that makes Oxa an agent rather than a remote control:
- * look at the screen, ask the brain for one action, check it against the
- * safety rules, do it, look again. Repeats until the goal is done, the user
- * stops it, or it needs the user's answer.
+ * Task-command entry point. The old per-phone proxy brain is gone
+ * (0.4.0): all thinking happens on Mr Dulal's main brain server, which
+ * drives the living figure (think/scan/safe-tap). Direct task commands
+ * typed here are therefore answered honestly in Bengali instead of
+ * silently calling a proxy that no longer has settings UI. The legacy
+ * loop below is kept compiling for reference but is not started.
  */
 object AgentEngine {
 
@@ -39,26 +41,20 @@ object AgentEngine {
             report("আগে Accessibility অনুমতি চালু করুন, তারপর আবার বলুন।")
             return
         }
-        val settings = SettingsStore.load(context)
-        if (settings.endpoints.isEmpty()) {
-            report("আগে সেটিংসে আপনার প্রক্সি সার্ভারের ঠিকানা বসিয়ে সেভ করুন।")
-            return
-        }
         Speech.init(context)
-        isRunning.value = true
-        job = scope.launch {
-            try {
-                runLoop(settings, service, goal)
-            } catch (e: CancellationException) {
-                // stop() already reported the reason.
-            } catch (e: Exception) {
-                report("দুঃখিত, কাজটি থেমে গেছে: ${e.message ?: "অজানা সমস্যা"}")
-            } finally {
-                isRunning.value = false
-                pendingQuestionBn.value = null
-                service.hideOverlay()
+        val brain = com.agentoxa.app.brain.BrainSettingsStore.load(context)
+        report(
+            if (brain.isPaired && brain.brainEnabled) {
+                "এখন সব ভাবনা আপনার মূল brain server-এ হয় — প্রক্সি আর নেই। " +
+                    "Oxa সার্ভারের মন নিয়ে স্ক্রিনে ঘুরবে, দেখবে, নিরাপদ জায়গায় " +
+                    "হাত দিয়ে চাপও দিতে পারবে। সরাসরি কাজের নির্দেশ " +
+                    "(যেমন পোস্ট করা) brain server দিয়ে চালু করা পরের ধাপে আসবে।"
+            } else {
+                "আগে উপরে brain server-এর ঠিকানা আর জোড়া দেওয়ার কোড দিয়ে " +
+                    "জোড়া দিন। এখন সব ভাবনা ওই মূল সার্ভারেই হয়, প্রক্সি আর নেই।"
             }
-        }
+        )
+        // Legacy proxy loop intentionally not started (see class doc).
     }
 
     fun stop(reasonBn: String) {

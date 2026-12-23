@@ -6,6 +6,8 @@ import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
 import android.view.WindowManager
+import android.util.Log
+import com.agentoxa.app.ScreenshotCapture
 import com.agentoxa.app.Speech
 import com.agentoxa.app.brain.BrainIntent
 import com.agentoxa.app.brain.BrainLinkStatus
@@ -16,7 +18,12 @@ import com.agentoxa.app.brain.BrainSettings
 import com.agentoxa.app.brain.BrainSettingsStore
 import com.agentoxa.app.brain.ElementSummary
 import com.agentoxa.app.brain.IntentMapping
+import com.agentoxa.app.brain.InteractionBuffer
+import com.agentoxa.app.brain.InteractionEvent
+import com.agentoxa.app.brain.ScanSnapshot
 import com.agentoxa.app.brain.SituationSnapshot
+import com.agentoxa.app.brain.TapRateLimiter
+import com.agentoxa.app.brain.TapSafety
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -33,21 +40,29 @@ import kotlin.math.abs
  * Runs the living figure: owns the overlay window, the frame loop,
  * physics, motion generation, world map refresh and brain decisions.
  *
- * Version 1 scope is body + world awareness only. He walks, climbs,
- * sits, sleeps, watches typing and reacts — he does not click, type,
- * open apps or perform tasks. Those come in a later version behind
- * permission gates.
- *
- * Brain-server wiring (0.3.0): when paired and enabled, a think loop
- * sends a situation snapshot (counts/labels/bounds only, never typed
- * content) every ~8s or on an interesting event, and applies the
- * returned intent to the figure. The local instinct brain always runs
- * underneath: offline, server down, or intent expired, he simply keeps
- * living on reflex. Server intents move the body only.
+ * Brain-server wiring (0.4.0): when paired and enabled, a continuous
+ * think loop (every 5s, sooner on interesting events, backoff on
+ * failure) sends a situation snapshot — counts/labels/bounds only,
+ * never typed content — and applies the returned intent. Eyes are the
+ * accessibility tree: when the server sends request_scan the full tree
+ * summary goes to /v1/scan; a screenshot is a rare fallback only on
+ * request_screenshot with the eyes toggle on. Interaction events are
+ * aggregated as counts and batched to /v1/interactions. A server tap
+ * request makes him walk/reach to the point first, and the gesture
+ * happens only if TapSafety approves and the rate limit allows.
+ * The local instinct brain always runs underneath: offline, server
+ * down, or intent expired, he keeps living on reflex, never frozen.
+ * A StuckGuard watchdog guarantees sit/fall/stuck always recover.
  */
 class LivingOverlay(
     private val context: Context,
-    private val worldProvider: () -> WorldMap
+    private val worldProvider: () -> WorldMap,
+    /** Full accessibility scan snapshot, or null for Oxa's own screen. */
+    private val scanProvider: () -> ScanSnapshot? = { null },
+    /** Rare screenshot fallback; null when unavailable/old Android. */
+    private val screenshotProvider: suspend () -> ScreenshotCapture? = { null },
+    /** Dispatch one tap gesture at pixels; TapSafety already approved. */
+    private val tapPerformer: suspend (Float, Float) -> Boolean = { _, _ -> false }
 ) {
     private val handler = Handler(Looper.getMainLooper())
     private val density = context.resources.displayMetrics.density
@@ -88,11 +103,39 @@ class LivingOverlay(
     private var consecutiveThinkFailures: Int = 0
     private var interestingEventPending: Boolean = false
     private var lastSpokeAtMs: Long = 0L
+    /** Speech timestamps (last hour) for speeches_last_hour. */
+    private val speechTimesMs = ArrayDeque<Long>()
+    // Body-state tracking for the think situation.
+    private var lastEffectiveBehaviour: Behaviour = Behaviour.IDLE
+    private var stillAnchor: Vec2? = null
+    private var stillSinceMs: Long = 0L
+    private var sittingSinceMs: Long = 0L
+    private val appLabelCache = mutableMapOf<String, String>()
     private var lastPokeOrDragAtMs: Long = 0L
     /** (time, charsChanged) — counts only, for the typing window. */
     private val typingEvents = ArrayDeque<Pair<Long, Int>>()
     private var lastTypingAtMs: Long = 0L
     private val recentBehaviours = ArrayDeque<String>()
+
+    // -- eyes / interactions / tap / watchdog ------------------------------
+    private val interactionBuffer = InteractionBuffer()
+    private var lastInteractionFlushMs: Long = 0L
+    private var interactionFlushBackoffUntilMs: Long = 0L
+    private var lastScanAtMs: Long = 0L
+    private var lastScreenshotAtMs: Long = 0L
+    private val tapLimiter = TapRateLimiter()
+    private var pendingTap: PendingTap? = null
+    private val stuckGuard = StuckGuard()
+    private val overlayScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+
+    /** A server tap he is walking/reaching toward; not yet gestured. */
+    private data class PendingTap(
+        val label: String?,
+        val point: Vec2,
+        val startedAtMs: Long,
+        var reachSinceMs: Long = 0L,
+        var dispatched: Boolean = false
+    )
 
     var permissions: LivingPermissions = LivingPrefs.load(context)
 
@@ -185,6 +228,7 @@ class LivingOverlay(
         thinkJob?.cancel()
         thinkJob = null
         serverIntention = null
+        pendingTap = null
         handler.removeCallbacks(frameRunnable)
         view?.let { figureView ->
             try {
@@ -241,6 +285,20 @@ class LivingOverlay(
 
     fun onUserActivity() {
         brain.onUserActivity(System.currentTimeMillis())
+    }
+
+    /**
+     * One accessibility interaction, already privacy-vetted by the
+     * service (kind + app + safe label; text changes carry no label).
+     * Aggregated as counts and batched to the brain server.
+     */
+    fun onInteraction(event: InteractionEvent) {
+        interactionBuffer.record(event)
+    }
+
+    /** Something interesting happened: think sooner (still rate-capped). */
+    fun onInterestingEvent() {
+        interestingEventPending = true
     }
 
     // -------------------------------------------------------------- internals
@@ -306,6 +364,27 @@ class LivingOverlay(
                 wanderEnabled = permissions.wanderEnabled,
                 observeTypingEnabled = permissions.observeTypingEnabled
             )
+            // After a sit timeout he must move for a while, even if the
+            // reflex brain feels like sitting again straight away.
+            val decidedFinal = if (decided.behaviour in StuckGuard.SIT_LIKE &&
+                stuckGuard.isSitSuppressed(nowMs)
+            ) {
+                Intention(
+                    Behaviour.WALK,
+                    target = Vec2(
+                        if (body.feet.x < world.screenWidth / 2f) {
+                            world.screenWidth * 0.78f
+                        } else {
+                            world.screenWidth * 0.22f
+                        },
+                        world.floorY
+                    ),
+                    durationSeconds = 7f,
+                    travelSpeed = 190f
+                )
+            } else {
+                decided
+            }
             val server = serverIntention
             val localUrgent = decided.behaviour == Behaviour.WAKE_UP ||
                 (decided.behaviour == Behaviour.SLEEP && brain.state.energy < 0.12f)
@@ -315,11 +394,17 @@ class LivingOverlay(
                 nowMs - lastPokeOrDragAtMs > 1_800L &&
                 !localUrgent
             if (useServer) {
-                if (serverIntentionFresh || intention !== server) {
-                    intention = server
+                val sameAsCurrent = intention?.behaviour == server.behaviour &&
+                    ((intention?.target == null && server.target == null) ||
+                        (intention?.target != null && server.target != null &&
+                            intention!!.target!!.distanceTo(server.target!!) < 32f))
+                if (serverIntentionFresh && !sameAsCurrent) {
                     behaviourTime = 0f
                     variationSeed++
                 }
+                // Same behaviour re-asked (e.g. "sit" every think): keep
+                // the behaviour clock running so the sit timeout fires.
+                intention = server
                 serverIntentionFresh = false
             } else {
                 if (server != null && nowMs >= serverIntentionUntilMs) {
@@ -327,17 +412,19 @@ class LivingOverlay(
                 }
                 val previous = intention
                 val changed = previous == null ||
-                    decided.behaviour != previous.behaviour ||
-                    decided.platform !== previous.platform ||
-                    (decided.target?.distanceTo(previous.target ?: decided.target) ?: 0f) > 24f
+                    decidedFinal.behaviour != previous.behaviour ||
+                    decidedFinal.platform !== previous.platform ||
+                    (decidedFinal.target?.distanceTo(
+                        previous.target ?: decidedFinal.target
+                    ) ?: 0f) > 24f
                 if (changed) {
-                    intention = decided
+                    intention = decidedFinal
                     behaviourTime = 0f
                     variationSeed++
                 } else {
                     // Same intention refreshed (e.g. still watching typing):
                     // keep the clock and variation so motion stays smooth.
-                    intention = decided
+                    intention = decidedFinal
                 }
             }
             intention?.behaviour?.let { noteRecentBehaviour(it) }
@@ -345,9 +432,23 @@ class LivingOverlay(
 
         val current = intention ?: Intention(Behaviour.IDLE, durationSeconds = 3f)
         val behaviour = effectiveBehaviour(nowMs, body, current)
+        lastEffectiveBehaviour = behaviour
+        // Still/sitting clocks for the server's anti-stuck logic.
+        val anchor = stillAnchor
+        if (anchor == null || body.feet.distanceTo(anchor) > 10f ||
+            body.dragged || !body.grounded
+        ) {
+            stillAnchor = body.feet
+            stillSinceMs = nowMs
+        }
+        if (behaviour in StuckGuard.SIT_LIKE && body.grounded) {
+            if (sittingSinceMs == 0L) sittingSinceMs = nowMs
+        } else {
+            sittingSinceMs = 0L
+        }
 
         // Translate intention into physics goals. He walks to targets;
-        // he never teleports and never clicks anything in version 1.
+        // taps happen only via updatePendingTap after TapSafety approval.
         body.desiredSpeedX = desiredSpeed(body, current, behaviour)
         maybeClimbOrJump(body, current, behaviour)
 
@@ -355,14 +456,78 @@ class LivingOverlay(
         body.step(dt, world)
         if (wasFalling && body.grounded) {
             brain.onLandedHard(nowMs)
-            getUpUntilMs = nowMs + 900L
+            getUpUntilMs = nowMs + 1_100L
             behaviourTime = 0f
+            // A hard landing cancels a sit/lie order: he gets up and
+            // moves instead of staying sprawled in a sitting pose.
+            if (serverIntention?.behaviour in StuckGuard.SIT_LIKE) {
+                serverIntention = null
+            }
+            if (intention?.behaviour in StuckGuard.SIT_LIKE) {
+                intention = Intention(Behaviour.GET_UP, durationSeconds = 1.6f)
+            }
         }
         wasGrounded = body.grounded
 
+        // Watchdog: sit timeout, wedged travel, lost floor, endless
+        // get-up. Whatever happens, he stands and moves again.
+        when (stuckGuard.sample(
+            nowMs = nowMs,
+            behaviour = behaviour,
+            feet = body.feet,
+            grounded = body.grounded,
+            dragged = body.dragged,
+            hanging = body.hanging,
+            target = current.target
+        )) {
+            StuckGuard.Verdict.GET_UP_AND_WALK -> {
+                Log.i(TAG, "watchdog: get up and walk (was $behaviour)")
+                serverIntention = null
+                pendingTap = null
+                body.recoverStand(world)
+                getUpUntilMs = nowMs + 1_100L
+                intention = Intention(
+                    Behaviour.WALK,
+                    target = Vec2(
+                        if (body.feet.x < world.screenWidth / 2f) {
+                            world.screenWidth * 0.75f
+                        } else {
+                            world.screenWidth * 0.25f
+                        },
+                        world.floorY
+                    ),
+                    durationSeconds = 7f,
+                    travelSpeed = 200f
+                )
+                behaviourTime = 0f
+                variationSeed++
+            }
+            StuckGuard.Verdict.RESET_TO_FLOOR -> {
+                Log.i(TAG, "watchdog: reset to floor (was $behaviour)")
+                serverIntention = null
+                pendingTap = null
+                body.teleport(
+                    Vec2(
+                        body.feet.x.coerceIn(
+                            world.screenWidth * 0.15f, world.screenWidth * 0.85f
+                        ),
+                        world.floorY
+                    )
+                )
+                body.recoverStand(world)
+                getUpUntilMs = nowMs + 1_100L
+                intention = Intention(Behaviour.IDLE, durationSeconds = 2.5f)
+                behaviourTime = 0f
+                variationSeed++
+            }
+            StuckGuard.Verdict.NONE -> Unit
+        }
+
+        updatePendingTap(nowMs, body)
+
         val lookTarget = lookTargetFor(body, current, behaviour)
         val reachTarget = if (behaviour == Behaviour.REACH) {
-            current.platform?.center ?: current.target
+            pendingTap?.point ?: current.platform?.center ?: current.target
         } else {
             null
         }
@@ -578,11 +743,12 @@ class LivingOverlay(
                     continue
                 }
                 val now = System.currentTimeMillis()
+                flushInteractionsIfDue(now)
                 val eventDue = interestingEventPending &&
                     consecutiveThinkFailures == 0 &&
                     now - lastThinkAtMs >= BrainProtocol.EVENT_MIN_GAP_MS
                 if (now < nextThinkAtMs && !eventDue) {
-                    delay(400L)
+                    delay(300L)
                     continue
                 }
                 interestingEventPending = false
@@ -590,12 +756,37 @@ class LivingOverlay(
                 try {
                     val intent = brainClient.think(buildSituation(now))
                     consecutiveThinkFailures = 0
-                    nextThinkAtMs =
-                        System.currentTimeMillis() + BrainProtocol.THINK_INTERVAL_MS
+                    nextThinkAtMs = System.currentTimeMillis() +
+                        if (intent.rateLimited) {
+                            // Server budget spent: reflex intent, slow down.
+                            maxOf(BrainProtocol.THINK_INTERVAL_MS, 15_000L)
+                        } else {
+                            BrainProtocol.THINK_INTERVAL_MS
+                        }
                     applyServerIntent(intent, settings)
+                    val timeText = formatClockTime(System.currentTimeMillis())
                     BrainLinkStatus.paired.value = true
+                    BrainLinkStatus.lastThinkBn.value =
+                        "শেষ ভাবনা: $timeText — ${intent.behaviour} (${intent.emotion})" +
+                            " · ${intent.source}" +
+                            if (intent.promptVersion.isNotBlank()) {
+                                " · prompt ${intent.promptVersion}"
+                            } else {
+                                ""
+                            } +
+                            if (intent.rateLimited) " · rate-limited" else "" +
+                            if (intent.requestScan) {
+                                " · চোখে দেখতে চেয়েছে (${intent.scanReason ?: "requested"})"
+                            } else {
+                                ""
+                            }
                     BrainLinkStatus.statusBn.value =
                         "সার্ভার মস্তিষ্ক: চলছে — শেষ ভাবনা ${intent.behaviour} (${intent.emotion})।"
+                    // Eyes: accessibility scan when asked; screenshot
+                    // only as the rare explicit fallback. Both may
+                    // return a follow-up intent, applied the same way.
+                    handleScanRequest(intent, settings)
+                    handleScreenshotRequest(intent, settings)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -608,6 +799,100 @@ class LivingOverlay(
                     // serverIntention expires on its own; reflex takes over.
                 }
             }
+        }
+    }
+
+    /** Server asked for eyes: scan the accessibility tree, POST /v1/scan. */
+    private suspend fun handleScanRequest(intent: BrainIntent, settings: BrainSettings) {
+        if (!intent.requestScan) return
+        val now = System.currentTimeMillis()
+        if (!settings.visionEnabled) {
+            Log.i(TAG, "scan requested but eyes toggle is off")
+            return
+        }
+        if (now - lastScanAtMs < BrainProtocol.SCAN_MIN_GAP_MS) return
+        lastScanAtMs = now
+        try {
+            val snapshot = scanProvider() ?: return
+            val followUp = brainClient.scan(
+                snapshot = snapshot,
+                reason = intent.scanReason,
+                screenWidth = world.screenWidth.toInt(),
+                screenHeight = world.screenHeight.toInt()
+            )
+            Log.i(
+                TAG,
+                "scan sent: ${snapshot.elements.size} elements" +
+                    " reason=${intent.scanReason} truncated=${snapshot.truncated}"
+            )
+            if (followUp != null) applyServerIntent(followUp, settings)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.i(TAG, "scan failed: ${e.message}")
+        }
+    }
+
+    /** Rare screenshot fallback: only on explicit server request. */
+    private suspend fun handleScreenshotRequest(
+        intent: BrainIntent,
+        settings: BrainSettings
+    ) {
+        if (!intent.requestScreenshot) return
+        val now = System.currentTimeMillis()
+        if (!settings.visionEnabled) {
+            Log.i(TAG, "screenshot requested but eyes toggle is off")
+            return
+        }
+        if (now - lastScreenshotAtMs < BrainProtocol.SCREENSHOT_MIN_GAP_MS) return
+        lastScreenshotAtMs = now
+        try {
+            val capture = screenshotProvider() ?: run {
+                Log.i(TAG, "screenshot unavailable (old Android/secure/own screen)")
+                return
+            }
+            val followUp = brainClient.see(
+                jpegBase64 = capture.jpegBase64,
+                situation = buildSituation(now),
+                visionEnabled = settings.visionEnabled
+            )
+            Log.i(TAG, "screenshot sent: ${capture.width}x${capture.height}")
+            if (followUp != null) applyServerIntent(followUp, settings)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.i(TAG, "see failed: ${e.message}")
+        }
+    }
+
+    /** Batch aggregated interaction counts to /v1/interactions. */
+    private suspend fun flushInteractionsIfDue(nowMs: Long) {
+        if (nowMs < interactionFlushBackoffUntilMs) return
+        val due = nowMs - lastInteractionFlushMs >=
+            BrainProtocol.INTERACTION_FLUSH_MS
+        if (!due && interactionBuffer.size() <
+            BrainProtocol.MAX_INTERACTIONS_PER_BATCH
+        ) {
+            return
+        }
+        val batch = interactionBuffer.drain()
+        if (batch.isEmpty()) {
+            lastInteractionFlushMs = nowMs
+            return
+        }
+        lastInteractionFlushMs = nowMs
+        try {
+            brainClient.sendInteractions(batch)
+            // More than one batch queued: flush the rest promptly.
+            if (interactionBuffer.size() > 0) lastInteractionFlushMs = 0L
+        } catch (e: CancellationException) {
+            interactionBuffer.restore(batch)
+            throw e
+        } catch (e: Exception) {
+            // Keep the counts, retry later; never block thinking on this.
+            interactionBuffer.restore(batch)
+            interactionFlushBackoffUntilMs = nowMs + 30_000L
+            Log.i(TAG, "interactions flush failed, will retry")
         }
     }
 
@@ -632,7 +917,10 @@ class LivingOverlay(
                     x = platform.left.toInt(),
                     y = platform.top.toInt(),
                     w = platform.width.toInt(),
-                    h = platform.height.toInt()
+                    h = platform.height.toInt(),
+                    clickable = platform.clickable,
+                    editable = false,
+                    scrollable = platform.scrollable
                 )
             }
             .toMutableList()
@@ -643,12 +931,27 @@ class LivingOverlay(
                 x = field.left.toInt(),
                 y = field.top.toInt(),
                 w = field.width.toInt(),
-                h = field.height.toInt()
+                h = field.height.toInt(),
+                clickable = field.clickable,
+                editable = true,
+                scrollable = field.scrollable
             )
         }
-        val foreground = world.packageName
+        val foregroundPackage = world.packageName
             .takeIf { it.isNotBlank() && it != context.packageName }
-            ?: "unknown"
+            .orEmpty()
+        val foreground = if (foregroundPackage.isBlank()) {
+            "unknown"
+        } else {
+            appLabel(foregroundPackage)
+        }
+        val settings = brainSettings
+        val posture = postureNow()
+        while (speechTimesMs.isNotEmpty() &&
+            nowMs - speechTimesMs.first() > 3_600_000L
+        ) {
+            speechTimesMs.removeFirst()
+        }
         return SituationSnapshot(
             mood = BrainProtocol.moodWord(
                 brain.state.mood, brain.state.energy,
@@ -664,23 +967,103 @@ class LivingOverlay(
             timeIso = formatIsoTime(nowMs),
             foregroundApp = foreground,
             visibleElements = elements,
-            recentBehaviours = recentBehaviours.toList()
+            recentBehaviours = recentBehaviours.toList(),
+            foregroundAppPackage = foregroundPackage,
+            posture = posture,
+            fallen = posture == "fallen",
+            stillSeconds = if (stillSinceMs == 0L) {
+                0f
+            } else {
+                ((nowMs - stillSinceMs) / 1000f).coerceAtLeast(0f)
+            },
+            sittingSeconds = if (sittingSinceMs == 0L) {
+                0f
+            } else {
+                ((nowMs - sittingSinceMs) / 1000f).coerceAtLeast(0f)
+            },
+            screenWidth = world.screenWidth.toInt(),
+            screenHeight = world.screenHeight.toInt(),
+            allowTap = settings.tapEnabled,
+            visionEnabled = settings.visionEnabled,
+            speechesLastHour = speechTimesMs.size
         )
     }
 
-    /** Apply one server intent to the body. Movement and rare speech only. */
+    /** App label for a package (cached), falling back to the package. */
+    private fun appLabel(packageName: String): String =
+        appLabelCache.getOrPut(packageName) {
+            try {
+                val pm = context.packageManager
+                pm.getApplicationLabel(
+                    pm.getApplicationInfo(packageName, 0)
+                ).toString().ifBlank { packageName }
+            } catch (e: Exception) {
+                packageName
+            }
+        }
+
+    /** Posture word for the server, from the effective body behaviour. */
+    private fun postureNow(): String {
+        val body = physics
+        return when {
+            body?.dragged == true -> "dragged"
+            body?.hanging == true -> "hanging"
+            lastEffectiveBehaviour == Behaviour.FALL ||
+                lastEffectiveBehaviour == Behaviour.GET_UP -> "fallen"
+            lastEffectiveBehaviour in StuckGuard.SIT_LIKE &&
+                lastEffectiveBehaviour != Behaviour.LIE_DOWN -> "sitting"
+            lastEffectiveBehaviour == Behaviour.LIE_DOWN ||
+                lastEffectiveBehaviour == Behaviour.SLEEP -> "lying"
+            body != null && !body.grounded -> "airborne"
+            else -> "standing"
+        }
+    }
+
+    /**
+     * Apply one server intent to the body: movement, rare speech, and
+     * scheduling a safe tap (walk/reach first, gesture later if
+     * TapSafety and the rate limit allow).
+     */
     private fun applyServerIntent(intent: BrainIntent, settings: BrainSettings) {
         val feet = physics?.feet ?: Vec2(world.screenWidth / 2f, world.floorY)
         val mapped = IntentMapping.intentionFor(intent, world, feet) ?: return
         IntentMapping.applyEmotion(brain.state, intent.emotion)
-        serverIntention = mapped
-        serverIntentionUntilMs = System.currentTimeMillis() +
-            (mapped.durationSeconds * 1000f).toLong()
-        serverIntentionFresh = true
-        noteRecentBehaviour(mapped.behaviour)
-        // Vision toggle is stored only in this version: no screenshot is
-        // captured or sent, whatever the toggle says.
         val now = System.currentTimeMillis()
+        serverIntention = if (mapped.behaviour in StuckGuard.SIT_LIKE &&
+            stuckGuard.isSitSuppressed(now)
+        ) {
+            // He just timed out of sitting; a repeated "sit" becomes a
+            // walk instead of pinning him down again.
+            Intention(
+                Behaviour.WALK,
+                target = Vec2(
+                    if (feet.x < world.screenWidth / 2f) {
+                        world.screenWidth * 0.78f
+                    } else {
+                        world.screenWidth * 0.22f
+                    },
+                    world.floorY
+                ),
+                durationSeconds = 7f,
+                travelSpeed = 200f
+            )
+        } else {
+            mapped
+        }
+        serverIntentionUntilMs = now +
+            (serverIntention!!.durationSeconds * 1000f).toLong()
+        serverIntentionFresh = true
+        noteRecentBehaviour(serverIntention!!.behaviour)
+        if (intent.tap != null) {
+            scheduleTap(intent.tap, settings, now, intent.tapAllowed)
+        } else if (!intent.tapAllowed && intent.blockedReason != null) {
+            // Server refused the tap (safety.tap_allowed=false): reach
+            // only via the mapped behaviour, never gesture.
+            BrainLinkStatus.lastTapBn.value =
+                "শেষ চাপ (tap): ${formatClockTime(now)} — সার্ভার অনুমতি দেয়নি" +
+                    " (${intent.blockedReason}), চাপ দেওয়া হয়নি।"
+            Log.i(TAG, "tap blocked by server: ${intent.blockedReason}")
+        }
         if (BrainProtocol.shouldSpeak(
                 intent, settings.speechEnabled, lastSpokeAtMs, now
             )
@@ -688,7 +1071,157 @@ class LivingOverlay(
             Speech.init(context)
             Speech.speakBengali(intent.speech.orEmpty())
             lastSpokeAtMs = now
+            speechTimesMs.addLast(now)
         }
+    }
+
+    /**
+     * Vet a server tap request and, if allowed, send him walking/
+     * reaching toward the point. The gesture itself happens in
+     * [updatePendingTap] once his hand is there.
+     */
+    private fun scheduleTap(
+        tap: com.agentoxa.app.brain.TapRequest,
+        settings: BrainSettings,
+        nowMs: Long,
+        serverTapAllowed: Boolean
+    ) {
+        fun logTap(messageBn: String) {
+            BrainLinkStatus.lastTapBn.value =
+                "শেষ চাপ (tap): ${formatClockTime(nowMs)} — $messageBn"
+            Log.i(TAG, "tap: $messageBn")
+        }
+        if (!serverTapAllowed) {
+            logTap("সার্ভার অনুমতি দেয়নি (tap_allowed=false), চাপ দেওয়া হয়নি।")
+            return
+        }
+        if (!settings.tapEnabled) {
+            logTap("চাপ দেওয়ার সুইচ বন্ধ, তাই চাপ দেওয়া হয়নি।")
+            return
+        }
+        val platform = IntentMapping.findTargetPlatform(world, tap.label, physics?.feet
+            ?: Vec2(world.screenWidth / 2f, world.floorY))
+        val point = tap.resolvePixels(world.screenWidth, world.screenHeight)
+            ?.let { Vec2(it.first, it.second) }
+            ?: platform?.center
+        if (point == null) {
+            logTap("জায়গাটা বোঝা যায়নি, তাই চাপ দেওয়া হয়নি।")
+            return
+        }
+        // Label of the smallest non-editable element actually under the
+        // point: the server cannot talk its way past what is really there.
+        val elementLabel = world.platforms
+            .filter { !it.editable && it.contains(point) && it.label.isNotBlank() }
+            .minByOrNull { it.width * it.height }
+            ?.label ?: platform?.label
+        val block = TapSafety.blockReason(tap.label, elementLabel, world.packageName)
+        if (block != null) {
+            logTap(block)
+            // Curiosity without clicking: reach toward it, touch nothing.
+            serverIntention = Intention(
+                Behaviour.REACH,
+                target = point,
+                platform = platform,
+                durationSeconds = 4f,
+                travelSpeed = 220f
+            )
+            serverIntentionUntilMs = nowMs + 4_000L
+            serverIntentionFresh = true
+            return
+        }
+        if (tapLimiter.remaining(nowMs) <= 0) {
+            logTap("মিনিটে সর্বোচ্চ ৩ বার চাপের সীমা শেষ, অপেক্ষা করছে।")
+            return
+        }
+        pendingTap = PendingTap(tap.label ?: elementLabel, point, nowMs)
+        serverIntention = Intention(
+            Behaviour.REACH,
+            target = point,
+            platform = platform,
+            durationSeconds = 14f,
+            travelSpeed = 270f
+        )
+        serverIntentionUntilMs = nowMs + 14_000L
+        serverIntentionFresh = true
+        logTap("“${tap.label ?: elementLabel ?: "জায়গাটার"}” দিকে হেঁটে হাত বাড়াচ্ছে…")
+    }
+
+    /** Arrive, reach with the hand, then (only then) dispatch the tap. */
+    private fun updatePendingTap(nowMs: Long, body: FigurePhysics) {
+        val pending = pendingTap ?: return
+        if (pending.dispatched) return
+        if (nowMs - pending.startedAtMs > TAP_TIMEOUT_MS) {
+            pendingTap = null
+            BrainLinkStatus.lastTapBn.value =
+                "শেষ চাপ (tap): ${formatClockTime(nowMs)} — পৌঁছাতে পারেনি, চাপ দেওয়া হয়নি।"
+            Log.i(TAG, "tap timed out before arrival")
+            return
+        }
+        val nearX = abs(body.feet.x - pending.point.x) <= figureHeight * 0.85f
+        if (!nearX || !body.grounded || body.dragged) {
+            pending.reachSinceMs = 0L
+            return
+        }
+        if (pending.reachSinceMs == 0L) {
+            pending.reachSinceMs = nowMs
+            return
+        }
+        // Hand has been reaching toward the point for a beat: tap now,
+        // re-checking safety and the rate limit at gesture time.
+        if (nowMs - pending.reachSinceMs < 500L) return
+        pending.dispatched = true
+        pendingTap = null
+        val elementLabel = world.platforms
+            .filter { !it.editable && it.contains(pending.point) && it.label.isNotBlank() }
+            .minByOrNull { it.width * it.height }
+            ?.label
+        val block = TapSafety.blockReason(pending.label, elementLabel, world.packageName)
+        if (block != null || !brainSettings.tapEnabled) {
+            BrainLinkStatus.lastTapBn.value =
+                "শেষ চাপ (tap): ${formatClockTime(nowMs)} — " +
+                    (block ?: "চাপ দেওয়ার সুইচ বন্ধ।")
+            Log.i(TAG, "tap blocked at gesture time")
+            return
+        }
+        if (!tapLimiter.tryAcquire(nowMs)) {
+            BrainLinkStatus.lastTapBn.value =
+                "শেষ চাপ (tap): ${formatClockTime(nowMs)} — মিনিটে ৩ বারের সীমা শেষ।"
+            return
+        }
+        val point = pending.point
+        val label = pending.label
+        overlayScope.launch {
+            val done = try {
+                tapPerformer(point.x, point.y)
+            } catch (e: Exception) {
+                false
+            }
+            val message = if (done) {
+                "“${label ?: "জায়গাটায়"}” হাত দিয়ে চাপ দিয়েছে।"
+            } else {
+                "চাপ দেওয়া যায়নি।"
+            }
+            BrainLinkStatus.lastTapBn.value =
+                "শেষ চাপ (tap): ${formatClockTime(System.currentTimeMillis())} — $message"
+            Log.i(TAG, "tap dispatched=$done label=$label")
+            serverIntention = null
+            if (done) {
+                intention = Intention(Behaviour.CELEBRATE, durationSeconds = 1.8f)
+                behaviourTime = 0f
+                interestingEventPending = true
+            }
+        }
+    }
+
+    private fun formatClockTime(nowMs: Long): String {
+        val calendar = Calendar.getInstance()
+        calendar.timeInMillis = nowMs
+        return String.format(
+            Locale.US, "%02d:%02d:%02d",
+            calendar.get(Calendar.HOUR_OF_DAY),
+            calendar.get(Calendar.MINUTE),
+            calendar.get(Calendar.SECOND)
+        )
     }
 
     private fun pruneTypingEvents(nowMs: Long) {
@@ -734,5 +1267,7 @@ class LivingOverlay(
         const val DEFAULT_HEIGHT_DP = 105f
         private const val WORLD_REFRESH_MS = 700L
         private const val BRAIN_TICK_MS = 280L
+        private const val TAP_TIMEOUT_MS = 12_000L
+        private const val TAG = "AgentOxaLiving"
     }
 }

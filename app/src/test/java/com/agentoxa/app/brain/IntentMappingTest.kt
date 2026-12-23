@@ -35,6 +35,10 @@ class IntentMappingTest {
             assertNotNull("no mapping for $name", IntentMapping.mapBehaviour(name))
         }
         assertEquals(Behaviour.SIT_DANGLE, IntentMapping.mapBehaviour("dangle"))
+        assertEquals(Behaviour.EXPLORE, IntentMapping.mapBehaviour("explore"))
+        assertEquals(Behaviour.WANDER, IntentMapping.mapBehaviour("wander"))
+        assertEquals(Behaviour.GET_UP, IntentMapping.mapBehaviour("get_up"))
+        assertEquals(Behaviour.REACH, IntentMapping.mapBehaviour("tap"))
         assertEquals(Behaviour.WATCH_TYPING, IntentMapping.mapBehaviour("watch_typing"))
         assertNull(IntentMapping.mapBehaviour("click_button"))
         assertNull(IntentMapping.mapBehaviour(""))
@@ -45,6 +49,9 @@ class IntentMappingTest {
         assertEquals("dangle", IntentMapping.serverName(Behaviour.SIT_DANGLE))
         assertEquals("watch_typing", IntentMapping.serverName(Behaviour.WATCH_TYPING))
         assertEquals("walk", IntentMapping.serverName(Behaviour.WALK))
+        assertEquals("explore", IntentMapping.serverName(Behaviour.EXPLORE))
+        assertEquals("wander", IntentMapping.serverName(Behaviour.WANDER))
+        assertEquals("get_up", IntentMapping.serverName(Behaviour.GET_UP))
     }
 
     @Test
@@ -109,6 +116,27 @@ class IntentMappingTest {
         )
         assertEquals(Behaviour.WATCH_TYPING, intention?.behaviour)
         assertEquals(field, intention?.platform)
+    }
+
+    @Test
+    fun exploreAndWanderTravelWithoutTarget() {
+        val feet = Vec2(200f, 2300f)
+        val explore = IntentMapping.intentionFor(
+            intent("explore"), world(emptyList()), feet
+        )
+        assertEquals(Behaviour.EXPLORE, explore?.behaviour)
+        assertTrue((explore?.target?.x ?: 0f) > 540f)
+        val wander = IntentMapping.intentionFor(
+            intent("wander", "Camera"),
+            world(listOf(platform("Camera", left = 400f, right = 600f))),
+            feet
+        )
+        assertEquals(Behaviour.WANDER, wander?.behaviour)
+        assertEquals("Camera", wander?.platform?.label)
+        val getUp = IntentMapping.intentionFor(
+            intent("get_up"), world(emptyList()), feet
+        )
+        assertEquals(Behaviour.GET_UP, getUp?.behaviour)
     }
 
     @Test

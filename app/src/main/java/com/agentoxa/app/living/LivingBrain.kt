@@ -379,9 +379,16 @@ class LocalInstinctBrain(seed: Long = System.nanoTime()) : LivingBrain {
             options += (0.7f + state.curiosity * 1.4f) to {
                 explorePlatformIntention(nowMs, feet, world)
             }
+            // Curiosity touch: walk to something interesting and reach a
+            // hand toward it — touching/looking, never clicking.
+            options += (0.55f + state.curiosity * 1.8f +
+                personality.curiosityTrait * 0.9f) to {
+                touchReachIntention(nowMs, feet, world)
+            }
         }
         options += (0.8f + (1f - state.energy) * 1.2f) to {
-            Intention(Behaviour.SIT, durationSeconds = random.nextFloat(5f, 11f))
+            // Capped: sitting is a rest, never a stuck state.
+            Intention(Behaviour.SIT, durationSeconds = random.nextFloat(4f, 8f))
         }
         options += (0.7f + state.curiosity) to {
             Intention(Behaviour.LOOK_AROUND, durationSeconds = random.nextFloat(3.5f, 6.5f))
@@ -505,7 +512,7 @@ class LocalInstinctBrain(seed: Long = System.nanoTime()) : LivingBrain {
         val edges = world.edgeSpots()
             .filter { !world.isOnKeyboard(it.second) }
         if (edges.isEmpty()) {
-            return Intention(Behaviour.SIT_DANGLE, durationSeconds = random.nextFloat(5f, 9f))
+            return Intention(Behaviour.SIT_DANGLE, durationSeconds = random.nextFloat(4f, 8f))
         }
         // Comfort bias: places he has sat before feel like his spots.
         val scored = edges.map { (platform, spot) ->
@@ -519,8 +526,33 @@ class LocalInstinctBrain(seed: Long = System.nanoTime()) : LivingBrain {
             behaviour = if (random.chance(0.55f)) Behaviour.SWING else Behaviour.SIT_DANGLE,
             target = world.avoidKeyboard(best.second),
             platform = best.first,
-            durationSeconds = random.nextFloat(6f, 12f),
+            durationSeconds = random.nextFloat(5f, 9f),
             travelSpeed = 170f
+        )
+    }
+
+    /**
+     * Go and touch something with a hand out of curiosity: reach toward
+     * an element's centre and hold a moment. No click ever happens here;
+     * only a server tap request that passes TapSafety can tap.
+     */
+    private fun touchReachIntention(
+        nowMs: Long,
+        feet: Vec2,
+        world: WorldMap
+    ): Intention {
+        val spots = world.interestingSpots()
+            .filter { !it.editable && !world.isOnKeyboard(it.center) }
+        val platform = random.pick(spots)
+            ?: return wanderIntention(nowMs, feet, world)
+        remember(nowMs, "touch", platform.label.ifBlank { "something" }, 0.35f)
+        state.curiosity = (state.curiosity - 0.06f).clamp(0f, 1f)
+        return Intention(
+            behaviour = Behaviour.REACH,
+            target = platform.center,
+            platform = platform,
+            durationSeconds = random.nextFloat(6f, 10f),
+            travelSpeed = random.nextFloat(160f, 240f)
         )
     }
 

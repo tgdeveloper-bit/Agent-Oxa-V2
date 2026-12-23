@@ -11,8 +11,11 @@ import com.agentoxa.app.SettingsStore
  * [SettingsStore]); nothing is hardcoded and nothing leaves the phone
  * except to the brain server he typed in.
  *
- * Defaults: brain ON (inactive until paired), speech OFF, vision OFF.
- * Vision is a toggle only in this version — no screenshot is ever sent.
+ * Defaults: brain ON (inactive until paired), speech OFF, eyes/vision
+ * ON (accessibility scan when the server asks; screenshot only as a
+ * rare server-requested fallback), safe-tap ON (TapSafety + rate limit
+ * always apply). Both are one switch away in the app, explained in
+ * Bengali next to the switch.
  */
 data class BrainSettings(
     /** Normalised base URL, or "" before Mr Dulal enters one. */
@@ -21,7 +24,9 @@ data class BrainSettings(
     val pairingCode: String = "",
     val brainEnabled: Boolean = true,
     val speechEnabled: Boolean = false,
-    val visionEnabled: Boolean = false,
+    val visionEnabled: Boolean = true,
+    /** Server may ask for one safe tap; TapSafety still decides. */
+    val tapEnabled: Boolean = true,
     val deviceId: String = "",
     val accessToken: String = "",
     val refreshToken: String = "",
@@ -48,7 +53,8 @@ object BrainSettingsStore {
             ),
             brainEnabled = prefs.getBoolean("brain_enabled", true),
             speechEnabled = prefs.getBoolean("speech_enabled", false),
-            visionEnabled = prefs.getBoolean("vision_enabled", false),
+            visionEnabled = prefs.getBoolean("vision_enabled", true),
+            tapEnabled = prefs.getBoolean("tap_enabled", true),
             deviceId = prefs.getString("device_id", "").orEmpty(),
             accessToken = SettingsStore.decrypt(
                 prefs.getString("access_token_enc", "").orEmpty()
@@ -67,7 +73,8 @@ object BrainSettingsStore {
         pairingCode: String,
         brainEnabled: Boolean,
         speechEnabled: Boolean,
-        visionEnabled: Boolean
+        visionEnabled: Boolean,
+        tapEnabled: Boolean = true
     ) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putString("base_url", baseUrl.trim())
@@ -75,6 +82,7 @@ object BrainSettingsStore {
             .putBoolean("brain_enabled", brainEnabled)
             .putBoolean("speech_enabled", speechEnabled)
             .putBoolean("vision_enabled", visionEnabled)
+            .putBoolean("tap_enabled", tapEnabled)
             .apply()
     }
 
@@ -113,6 +121,10 @@ object BrainSettingsStore {
  */
 object BrainLinkStatus {
     val statusBn = mutableStateOf("সার্ভার মস্তিষ্ক: এখনো জোড়া দেওয়া হয়নি।")
+    /** Last successful think, Bengali, with wall-clock time. */
+    val lastThinkBn = mutableStateOf("শেষ ভাবনা: এখনো হয়নি।")
+    /** Last tap decision (done or blocked, and why), Bengali. */
+    val lastTapBn = mutableStateOf("শেষ চাপ (tap): এখনো হয়নি।")
     val paired = mutableStateOf(false)
     val busy = mutableStateOf(false)
 

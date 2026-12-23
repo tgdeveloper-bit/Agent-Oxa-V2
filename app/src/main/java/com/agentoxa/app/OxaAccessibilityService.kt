@@ -6,11 +6,17 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.Rect
+import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.util.Base64
+import android.view.Display
 import android.view.Gravity
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
@@ -18,22 +24,37 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.agentoxa.app.brain.ElementSummary
+import com.agentoxa.app.brain.InteractionElement
+import com.agentoxa.app.brain.InteractionEvent
+import com.agentoxa.app.brain.ScanSnapshot
 import com.agentoxa.app.living.LivingOverlay
 import com.agentoxa.app.living.LivingPermissions
 import com.agentoxa.app.living.LivingPrefs
 import com.agentoxa.app.living.WorldMap
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.suspendCancellableCoroutine
+import java.io.ByteArrayOutputStream
+import java.util.concurrent.Executor
 import kotlin.coroutines.resume
+import kotlin.math.max
 
 /**
  * Oxa's eyes and hands.
  *
- * Eyes: turns the accessibility tree into a compact list of visible nodes.
- * Hands: taps, swipes, typing and global actions through gestures.
- * It also draws the floating status/stop pill and confirmation panel using
- * the accessibility overlay window, so the user can always interrupt.
+ * Eyes: the accessibility tree (labels/bounds/flags) is the primary
+ * sense — scanned when the brain server asks (request_scan), plus a
+ * counts-only stream of interaction events. A screenshot is taken only
+ * as a rare fallback when the server explicitly requests one and the
+ * eyes toggle is on. Password text and editable-field labels never
+ * leave this service.
+ * Hands: one safe tap at a time for the living figure (TapSafety has
+ * already approved it), plus the task-engine gestures.
+ * It also draws the floating status/stop pill and confirmation panel.
  */
+
+/** One downscaled JPEG screenshot, base64, ready for /v1/brain/see. */
+data class ScreenshotCapture(val jpegBase64: String, val width: Int, val height: Int)
 class OxaAccessibilityService : AccessibilityService() {
 
     private var overlayView: LinearLayout? = null
@@ -47,7 +68,13 @@ class OxaAccessibilityService : AccessibilityService() {
         super.onServiceConnected()
         instance = this
         Speech.init(this)
-        living = LivingOverlay(this) { WorldMap.fromSnapshot(snapshot()) }
+        living = LivingOverlay(
+            context = this,
+            worldProvider = { WorldMap.fromSnapshot(snapshot()) },
+            scanProvider = { scanElements() },
+            screenshotProvider = { captureScreenshotJpeg() },
+            tapPerformer = { x, y -> tapPixels(x, y) }
+        )
         living?.start()
     }
 
@@ -64,21 +91,315 @@ class OxaAccessibilityService : AccessibilityService() {
         living?.refreshBrainSettings()
     }
 
+    // Last foreground app seen, for app_change from/to.
+    private var lastForegroundPackage: String = ""
+    private var lastForegroundLabel: String = ""
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // The task engine polls a fresh snapshot each step. For the
-        // living figure we only forward activity signals: typing counts
-        // and timing, never typed content and never passwords.
+        // Forward activity signals only: exact interaction events with
+        // counts/bounds/labels (contentDescription/hint only). Typed
+        // content and passwords never reach the figure or the server.
         val figure = living ?: return
-        when (event?.eventType) {
+        val e = event ?: return
+        val pkg = e.packageName?.toString().orEmpty()
+        if (pkg.isBlank() || pkg == packageName) return
+        val now = System.currentTimeMillis()
+        val label = appLabel(pkg)
+        when (e.eventType) {
             AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> {
-                val source = event.source
-                if (source?.isPassword == true) return
-                val changed = event.addedCount + event.removedCount
+                if (e.source?.isPassword == true) return
+                val changed = e.addedCount + e.removedCount
                 figure.onUserTyping(if (changed > 0) changed else 1)
+                figure.onInteraction(
+                    InteractionEvent(
+                        type = "typing", tsMs = now,
+                        appPackage = pkg, appLabel = label,
+                        count = if (changed > 0) changed else 1
+                    )
+                )
             }
             AccessibilityEvent.TYPE_VIEW_CLICKED,
-            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> figure.onUserActivity()
+            AccessibilityEvent.TYPE_VIEW_LONG_CLICKED -> {
+                if (e.source?.isPassword == true) return
+                figure.onUserActivity()
+                figure.onInteraction(
+                    InteractionEvent(
+                        type = "click", tsMs = now,
+                        appPackage = pkg, appLabel = label,
+                        element = eventElement(e)
+                    )
+                )
+                figure.onInterestingEvent()
+            }
+            AccessibilityEvent.TYPE_VIEW_FOCUSED -> {
+                if (e.source?.isPassword == true) return
+                figure.onInteraction(
+                    InteractionEvent(
+                        type = "focus", tsMs = now,
+                        appPackage = pkg, appLabel = label,
+                        element = eventElement(e)
+                    )
+                )
+            }
+            AccessibilityEvent.TYPE_VIEW_SCROLLED -> {
+                val deltaY = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    e.scrollDeltaY
+                } else {
+                    0
+                }
+                figure.onInteraction(
+                    InteractionEvent(
+                        type = "scroll", tsMs = now,
+                        appPackage = pkg, appLabel = label,
+                        element = eventElement(e),
+                        count = 1,
+                        direction = when {
+                            deltaY > 0 -> "down"
+                            deltaY < 0 -> "up"
+                            else -> null
+                        },
+                        deltaY = if (deltaY != 0) deltaY else null
+                    )
+                )
+            }
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
+                figure.onUserActivity()
+                if (lastForegroundPackage.isNotBlank() &&
+                    lastForegroundPackage != pkg
+                ) {
+                    figure.onInteraction(
+                        InteractionEvent(
+                            type = "app_change", tsMs = now,
+                            appPackage = pkg, appLabel = label,
+                            fromApp = lastForegroundLabel.ifBlank {
+                                lastForegroundPackage
+                            },
+                            toApp = label
+                        )
+                    )
+                }
+                lastForegroundPackage = pkg
+                lastForegroundLabel = label
+                figure.onInteraction(
+                    InteractionEvent(
+                        type = "window", tsMs = now,
+                        appPackage = pkg, appLabel = label,
+                        windowType = e.className?.toString()
+                            ?.substringAfterLast('.')?.take(40),
+                        elementCount = countNodesCapped(rootInActiveWindow, 300)
+                    )
+                )
+                figure.onInterestingEvent()
+            }
+            // selected/content-change have no exact server type: dropped.
+            else -> Unit
         }
+    }
+
+    /** App label for a package, falling back to the package name. */
+    private fun appLabel(packageName: String): String = try {
+        val pm = packageManager
+        pm.getApplicationLabel(pm.getApplicationInfo(packageName, 0))
+            .toString().ifBlank { packageName }
+    } catch (ex: Exception) {
+        packageName
+    }
+
+    /**
+     * Element for an interaction event: bounds + flags, label from
+     * contentDescription/hint ONLY (never element text; editable
+     * fields contribute their hint, password fields nothing).
+     */
+    private fun eventElement(event: AccessibilityEvent): InteractionElement? {
+        val source = event.source ?: return null
+        if (source.isPassword) return null
+        val rect = Rect()
+        source.getBoundsInScreen(rect)
+        return InteractionElement(
+            label = safeNodeLabel(source),
+            x = rect.left,
+            y = rect.top,
+            w = rect.width().coerceAtLeast(0),
+            h = rect.height().coerceAtLeast(0),
+            clickable = source.isClickable,
+            editable = source.isEditable,
+            isPassword = false
+        )
+    }
+
+    /** contentDescription, else hint — never the element's text. */
+    private fun safeNodeLabel(node: AccessibilityNodeInfo): String {
+        if (node.isPassword) return ""
+        val label = node.contentDescription?.toString()?.trim().orEmpty()
+            .ifBlank {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    node.hintText?.toString()?.trim().orEmpty()
+                } else {
+                    ""
+                }
+            }
+        return label.replace(Regex("\\s+"), " ").take(80)
+    }
+
+    private fun countNodesCapped(
+        node: AccessibilityNodeInfo?,
+        cap: Int
+    ): Int? {
+        if (node == null) return null
+        var count = 0
+        val stack = ArrayDeque<AccessibilityNodeInfo>()
+        stack.addLast(node)
+        while (stack.isNotEmpty() && count < cap) {
+            val current = stack.removeLast()
+            count++
+            for (i in 0 until current.childCount) {
+                current.getChild(i)?.let { stack.addLast(it) }
+            }
+        }
+        return count
+    }
+
+    /**
+     * Full accessibility-tree scan for POST /v1/scan: labels
+     * (contentDescription/hint only, never element text), pixel
+     * bounds, role/view_id/flags/depth, capped at 300 elements with
+     * truncated set when more were present. Oxa's own window is
+     * never scanned (null).
+     */
+    fun scanElements(): ScanSnapshot? {
+        val metrics = resources.displayMetrics
+        val width = metrics.widthPixels.coerceAtLeast(1)
+        val height = metrics.heightPixels.coerceAtLeast(1)
+        val root = rootInActiveWindow ?: return null
+        val pkg = root.packageName?.toString().orEmpty()
+        if (pkg.isBlank() || pkg == packageName) return null
+        val out = mutableListOf<ElementSummary>()
+        var truncated = false
+        fun collect(node: AccessibilityNodeInfo, depth: Int) {
+            if (depth > 40) return
+            val rect = Rect()
+            node.getBoundsInScreen(rect)
+            val visible = node.isVisibleToUser &&
+                rect.width() > 0 && rect.height() > 0 &&
+                rect.bottom > 0 && rect.top < height &&
+                rect.right > 0 && rect.left < width
+            if (visible) {
+                val label = safeNodeLabel(node)
+                val interesting = label.isNotBlank() || node.isClickable ||
+                    node.isEditable || node.isScrollable
+                if (interesting) {
+                    if (out.size >= 300) {
+                        truncated = true
+                        return
+                    }
+                    out += ElementSummary(
+                        label = label,
+                        x = rect.left.coerceIn(0, width),
+                        y = rect.top.coerceIn(0, height),
+                        w = rect.width(),
+                        h = rect.height(),
+                        clickable = node.isClickable,
+                        editable = node.isEditable,
+                        scrollable = node.isScrollable,
+                        password = node.isPassword,
+                        role = node.className?.toString().orEmpty().take(60),
+                        viewId = node.viewIdResourceName.orEmpty().take(80),
+                        enabled = node.isEnabled,
+                        visible = node.isVisibleToUser,
+                        depth = depth
+                    )
+                }
+            }
+            for (i in 0 until node.childCount) {
+                val child = node.getChild(i) ?: continue
+                collect(child, depth + 1)
+            }
+        }
+        collect(root, 0)
+        return ScanSnapshot(
+            foregroundApp = appLabel(pkg),
+            appPackage = pkg,
+            elements = out,
+            truncated = truncated
+        )
+    }
+
+    /**
+     * Rare screenshot fallback (API 30+ takeScreenshot). Downscaled to
+     * at most 720px on the long side, JPEG-compressed, base64. Returns
+     * null gracefully on old Android, secure windows, or Oxa's own
+     * screen (settings may show codes).
+     */
+    suspend fun captureScreenshotJpeg(): ScreenshotCapture? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        val rootPkg = rootInActiveWindow?.packageName?.toString().orEmpty()
+        if (rootPkg == packageName) return null
+        val result = suspendCancellableCoroutine<ScreenshotResult?> { continuation ->
+            val executor = Executor { runnable ->
+                Handler(Looper.getMainLooper()).post(runnable)
+            }
+            try {
+                takeScreenshot(
+                    Display.DEFAULT_DISPLAY,
+                    executor,
+                    object : TakeScreenshotCallback {
+                        override fun onSuccess(screenshot: ScreenshotResult) {
+                            if (continuation.isActive) continuation.resume(screenshot)
+                        }
+
+                        override fun onFailure(errorCode: Int) {
+                            if (continuation.isActive) continuation.resume(null)
+                        }
+                    }
+                )
+            } catch (e: Exception) {
+                if (continuation.isActive) continuation.resume(null)
+            }
+        } ?: return null
+        return try {
+            val hardware = Bitmap.wrapHardwareBuffer(
+                result.hardwareBuffer, result.colorSpace
+            ) ?: return null
+            val software = hardware.copy(Bitmap.Config.ARGB_8888, false)
+            hardware.recycle()
+            result.hardwareBuffer.close()
+            if (software == null) return null
+            val longest = max(software.width, software.height)
+            val scaled = if (longest > 720) {
+                val scale = 720f / longest
+                Bitmap.createScaledBitmap(
+                    software,
+                    (software.width * scale).toInt().coerceAtLeast(1),
+                    (software.height * scale).toInt().coerceAtLeast(1),
+                    true
+                )
+            } else {
+                software
+            }
+            val bytes = ByteArrayOutputStream().use { stream ->
+                scaled.compress(Bitmap.CompressFormat.JPEG, 55, stream)
+                stream.toByteArray()
+            }
+            val capture = ScreenshotCapture(
+                jpegBase64 = Base64.encodeToString(bytes, Base64.NO_WRAP),
+                width = scaled.width,
+                height = scaled.height
+            )
+            if (scaled !== software) scaled.recycle()
+            software.recycle()
+            capture
+        } catch (e: Exception) {
+            try { result.hardwareBuffer.close() } catch (ignored: Exception) {}
+            null
+        }
+    }
+
+    /** One tap at exact pixels. Caller must have passed TapSafety. */
+    suspend fun tapPixels(x: Float, y: Float): Boolean {
+        val metrics = resources.displayMetrics
+        val safeX = x.coerceIn(0f, metrics.widthPixels.toFloat())
+        val safeY = y.coerceIn(0f, metrics.heightPixels.toFloat())
+        return gesture(listOf(safeX to safeY), durationMs = 90)
     }
 
     override fun onInterrupt() {

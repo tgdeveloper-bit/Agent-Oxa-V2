@@ -137,6 +137,26 @@ class FigurePhysics(
     }
 
     /**
+     * Reliable stand-up/reset: stop all motion, clear imbalance and
+     * hanging, and snap onto the surface under his feet. Used by the
+     * stuck watchdog so he can never stay fallen or wedged.
+     */
+    fun recoverStand(world: WorldMap) {
+        hanging = false
+        velocity = Vec2.ZERO
+        desiredSpeedX = 0f
+        imbalance = 0f
+        squash = 0f
+        queuedJumpVelocity = 0f
+        val margin = figureHeight * 0.22f
+        val safeX = feet.x.clamp(margin, world.screenWidth - margin)
+        val surfaceY = world.groundYAt(safeX, feet.y)
+        feet = Vec2(safeX, surfaceY)
+        groundY = surfaceY
+        grounded = true
+    }
+
+    /**
      * Advance one frame. [world] supplies platform collision; the
      * figure lands on the highest surface under his feet.
      */
@@ -193,7 +213,7 @@ class FigurePhysics(
         // Horizontal: ease toward the speed the brain/motion asked for,
         // with less control in the air than on the ground.
         val control = if (grounded) 10f else 2.2f
-        val newVx = lerp(velocity.x, desiredSpeedX, smoothFactor(control, dt))
+        var newVx = lerp(velocity.x, desiredSpeedX, smoothFactor(control, dt))
         var newVy = velocity.y + gravity * dt
         newVy = newVy.clamp(-2400f, terminalVelocity)
 
@@ -220,6 +240,11 @@ class FigurePhysics(
             }
             if (!grounded && impact > 900f) {
                 imbalance = max(imbalance, ((impact - 900f) / 1600f).clamp(0f, 1f))
+            }
+            // Hard landing kills sideways slide so he settles and can
+            // get up instead of skidding into an edge and falling again.
+            if (!grounded && impact > 700f) {
+                newVx *= 0.35f
             }
             grounded = true
         } else if (next.y < surfaceY - 1f) {
@@ -254,7 +279,7 @@ class FigurePhysics(
         } else {
             0f
         }
-        imbalance = (imbalance + turnStress - (if (grounded) 1.4f else 0.25f) * dt)
+        imbalance = (imbalance + turnStress - (if (grounded) 2.4f else 0.25f) * dt)
             .clamp(0f, 1f)
     }
 

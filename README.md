@@ -10,10 +10,9 @@ across the phone.
 
 ## Anatomy
 
-- **Head (brain):** a Groq model reached through the user's own proxy
-  servers, using an OpenAI-compatible `chat/completions` API. Up to six
-  endpoints can be configured; they are used in rotation and as failover,
-  and rate limits (HTTP 429) are respected.
+- **Head (brain):** Mr Dulal's main brain server only (0.4.0). The old
+  per-phone proxy settings UI is removed; the figure thinks through the
+  brain server continuously and falls back to local reflex offline.
 - **Eyes:** Android Accessibility. Oxa reads the visible screen as a compact
   list of nodes (text, description, bounds in 0–1000 coordinates).
 - **Hands:** Accessibility gestures and actions — tap, long-press, swipe,
@@ -31,8 +30,7 @@ across the phone.
 
 - Bengali dashboard: permission setup, voice/text command, live status and
   action log.
-- Settings for up to six proxy endpoints, model name (default
-  `openai/gpt-oss-120b`) and an API key encrypted with the Android KeyStore.
+- Brain-server pairing (URL + pairing code, encrypted on the phone).
 - Full agent loop with confirmation overlay, question-and-answer pause,
   loop detection and stop control.
 - GitHub Actions workflow that builds a debug APK on every push to `main`.
@@ -45,7 +43,7 @@ phone. Then:
 
 1. Open Agent Oxa and tap the Accessibility setup button.
 2. Enable **Agent Oxa** in Android Accessibility settings.
-3. Enter your proxy server address(es), model and key, then save.
+3. Enter the brain-server address and pairing code, then pair.
 4. Give a task in Bengali, by voice or text.
 
 ## Roadmap
@@ -81,29 +79,46 @@ are never read or stored. Version 1 does not click, type, open apps or
 perform tasks. Toggles (overlay / typing reaction / wandering) are in
 the app under "জীবন্ত Oxa"; he cannot change his own permissions.
 
-## Brain server wiring (0.3.0-brain-v1)
+## Brain server wiring (0.4.0-brain-v2)
 
-শরীর ফোনে, মন সার্ভারে — the body stays on the phone, the mind can live
-on Mr Dulal's brain server (`agent-oxa-brain-server`). In the app under
-"সার্ভার মস্তিষ্ক (Brain Server)" he types the server URL and pairing code
-himself; the code and the device tokens are stored encrypted on the
-phone only, never hardcoded. Pair/unpair buttons and a live status line
-are on that card, with toggles for brain on/off, rare speech (default
-off) and vision (default off; toggle only in this version — no
-screenshot is ever sent).
+শরীর ফোনে, মন সার্ভারে — the body stays on the phone, the mind lives
+on Mr Dulal's main brain server (`agent-oxa-brain-server`). No proxy
+settings remain in the app. He types the server URL and pairing code
+himself; code and device tokens are stored encrypted on the phone
+only, never hardcoded. Toggles: brain on/off, rare speech (default
+off), eyes/vision (default ON), safe tap (default ON, Bengali warning
+next to the switch). Status shows the last think and last tap decision
+with times.
 
-Every ~8 seconds, or sooner on a typing burst / app change, the phone
-sends a situation snapshot — mood/energy numbers, typing counts and
-speed bucket, foreground package, and a capped list of visible element
-labels + bounds — and applies the returned intent
-`{behaviour, target, emotion, speech}` to the figure: walk/climb/sit/
-hang to the named element, emotion nudges his inner state, speech only
-if the toggle is on and the server actually said something (rare, and
-rate-limited on the phone too). Typed content and passwords are never
-sent; editable fields appear only as a generic `input-field` spot.
-Offline or server down, the local instinct brain keeps him alive and
-retries back off — he never freezes. Server intents move the body only:
-no clicking, typing or app-opening in this version.
+The think loop runs continuously every 5s (sooner on typing burst /
+app change / click, backoff 10s→60s on failure) and applies the
+returned intent `{behaviour, target, emotion, speech}`. Typed content
+and passwords are never sent; editable fields are a generic
+`input-field` spot. Offline, the local reflex brain keeps him alive —
+he never freezes, and a watchdog guarantees sit/fall/stuck recovery
+(sit max 20s, then get up and walk; wedged travel and lost-floor
+resets).
+
+Eyes are the accessibility tree, not periodic screenshots: when a
+think reply contains `request_scan: true`, the phone scans the full
+tree (labels, pixel bounds, clickable/editable/scrollable flags;
+editable labels generic, password text never read) and POSTs
+`/v1/scan`. A screenshot (downscaled JPEG, base64, API 30+) goes to
+`/v1/brain/see` only as a rare fallback when the server sends
+`request_screenshot: true` and the eyes toggle is on (max 1/min).
+Accessibility interactions (window/click/focus/scroll/text-change
+counts, safe labels only) are aggregated and batched to
+`/v1/interactions` every ~15s.
+
+Tap access: an intent may include `tap: {label, x, y}` (x/y normalised
+0..1 or pixels). He walks/reaches to the point first, hand out, and
+only then gestures — and only if phone-side TapSafety approves both
+the server label and the real element label under the point, the app
+is not banking/payment/settings-like, and the 3-taps-per-minute limit
+allows. Password/payment/delete/send/call/purchase/confirm/security
+labels (English + Bengali) are always blocked; blocked taps become a
+curious reach without clicking. Every tap decision is logged in the
+app status and logcat (`AgentOxaLiving`).
 
 Pairing steps: deploy the brain server, then in the app enter its
 `https://` URL + the `PAIRING_CODE` value set on the server, tap

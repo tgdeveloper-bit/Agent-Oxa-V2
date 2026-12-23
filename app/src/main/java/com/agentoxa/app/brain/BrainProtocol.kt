@@ -8,9 +8,10 @@ import java.util.Locale
  *
  * Pure Kotlin on purpose: no Android, no org.json, so every rule here is
  * unit-testable on the JVM. The server is the mind; it returns an INTENT
- * only — {behaviour, target, emotion, speech, reason}. There is no task
- * execution in this version: an intent can move the figure, never click,
- * type or open an app.
+ * — {behaviour, target, emotion, speech, reason} — and may additionally
+ * ask for an accessibility scan (request_scan), rarely a screenshot
+ * (request_screenshot), or one safe tap (tap{label,x,y}). The phone
+ * re-checks every tap against TapSafety before any gesture is made.
  *
  * Privacy contract: a situation snapshot carries mood/energy numbers,
  * typing COUNTS and speed bucket, the foreground package name, and a
@@ -26,8 +27,49 @@ data class BrainIntent(
     val emotion: String,
     val speech: String?,
     val reason: String,
-    val source: String
+    val source: String,
+    /** Optional safe-tap request; phone-side TapSafety has the final say.
+     *  Only present when safety.tap_allowed was explicitly true. */
+    val tap: TapRequest? = null,
+    /** Server wants a fresh accessibility-tree scan (POST /v1/scan). */
+    val requestScan: Boolean = false,
+    /** Server wants a screenshot (rare fallback, POST /v1/brain/see). */
+    val requestScreenshot: Boolean = false,
+    val goal: String? = null,
+    val scanReason: String? = null,
+    val screenshotReason: String? = null,
+    /** safety.tap_allowed from the server; false/absent means never tap. */
+    val tapAllowed: Boolean = false,
+    /** safety.blocked_reason from the server, when a tap was refused. */
+    val blockedReason: String? = null,
+    val promptVersion: String = "",
+    val rateLimited: Boolean = false,
+    val scanUsed: Boolean = false,
+    val scanAgeSeconds: Double? = null
 )
+
+/**
+ * One tap the server asked for. [x]/[y] are screen PIXELS (the centre
+ * of the real element, server-validated); label-only taps resolve
+ * against the visible element with that label. Anything malformed or
+ * off-screen resolves to null and is never tapped.
+ */
+data class TapRequest(
+    val label: String?,
+    val x: Double?,
+    val y: Double?
+) {
+    /** Pixel point on a [screenWidth]x[screenHeight] screen, or null. */
+    fun resolvePixels(screenWidth: Float, screenHeight: Float): Pair<Float, Float>? {
+        val rawX = x ?: return null
+        val rawY = y ?: return null
+        if (!rawX.isFinite() || !rawY.isFinite()) return null
+        if (screenWidth <= 0f || screenHeight <= 0f) return null
+        return if (rawX < 0.0 || rawY < 0.0 ||
+            rawX > screenWidth || rawY > screenHeight
+        ) null else rawX.toFloat() to rawY.toFloat()
+    }
+}
 
 /** Tokens returned by register/refresh. Stored encrypted on the phone. */
 data class BrainTokens(
@@ -37,13 +79,71 @@ data class BrainTokens(
     val expiresInSeconds: Long
 )
 
-/** One visible element summary: label + pixel bounds, nothing else. */
+/**
+ * One visible element summary: label + pixel bounds + flags.
+ * For scans, [label] is contentDescription/hint ONLY — never element
+ * text, and never anything from an editable/password field's content.
+ */
 data class ElementSummary(
     val label: String,
     val x: Int,
     val y: Int,
     val w: Int,
-    val h: Int
+    val h: Int,
+    val clickable: Boolean = false,
+    val editable: Boolean = false,
+    val scrollable: Boolean = false,
+    /** True for password fields: label is forced empty, never text. */
+    val password: Boolean = false,
+    val className: String = "",
+    /** Accessibility class name, sent as scan element "role". */
+    val role: String = "",
+    val viewId: String = "",
+    val enabled: Boolean = true,
+    val visible: Boolean = true,
+    val depth: Int = 0
+)
+
+/** Element attached to an interaction event (exact server fields). */
+data class InteractionElement(
+    /** contentDescription/hint only; "" for password fields. */
+    val label: String,
+    val x: Int,
+    val y: Int,
+    val w: Int,
+    val h: Int,
+    val clickable: Boolean = false,
+    val editable: Boolean = false,
+    val isPassword: Boolean = false
+)
+
+/**
+ * One interaction event for POST /v1/interactions (exact server
+ * fields). Typing carries a count only — never text.
+ */
+data class InteractionEvent(
+    /** app_change | click | focus | scroll | typing | window */
+    val type: String,
+    val tsMs: Long,
+    val appPackage: String = "",
+    val appLabel: String = "",
+    val fromApp: String? = null,
+    val toApp: String? = null,
+    val element: InteractionElement? = null,
+    val count: Int? = null,
+    val direction: String? = null,
+    val deltaY: Int? = null,
+    val windowType: String? = null,
+    val elementCount: Int? = null
+)
+
+/** One accessibility scan snapshot for POST /v1/scan. */
+data class ScanSnapshot(
+    /** Foreground app label (same form as think foreground_app). */
+    val foregroundApp: String,
+    val appPackage: String,
+    val elements: List<ElementSummary>,
+    val truncated: Boolean = false
 )
 
 /** Situation snapshot sent to POST /v1/brain/think. Counts only, no text typed. */
@@ -60,7 +160,20 @@ data class SituationSnapshot(
     val timeIso: String,
     val foregroundApp: String,
     val visibleElements: List<ElementSummary>,
-    val recentBehaviours: List<String>
+    val recentBehaviours: List<String>,
+    val foregroundAppPackage: String = "",
+    /** standing | sitting | lying | fallen | ... */
+    val posture: String = "standing",
+    val fallen: Boolean = false,
+    val stillSeconds: Float = 0f,
+    val sittingSeconds: Float = 0f,
+    val screenWidth: Int = 0,
+    val screenHeight: Int = 0,
+    /** Tap toggle on the phone; server may only propose taps if true. */
+    val allowTap: Boolean = false,
+    /** Eyes toggle on the phone; gates scan + rare screenshot. */
+    val visionEnabled: Boolean = false,
+    val speechesLastHour: Int = 0
 )
 
 object BrainProtocol {
@@ -71,7 +184,9 @@ object BrainProtocol {
         "watch_typing", "look_around", "stretch", "scratch_head", "dangle",
         "dance", "yawn", "sneeze", "shiver", "celebrate", "sulk", "peek",
         "push", "hang", "swing", "roll", "crawl", "tiptoe", "stumble",
-        "wake_up", "lie_down", "hide", "follow_finger", "idle"
+        "wake_up", "lie_down", "hide", "follow_finger", "idle",
+        // V2: curiosity / recovery / touch
+        "explore", "wander", "get_up", "tap"
     )
 
     /** Mirrors ALLOWED_EMOTIONS in the server's app/brain.py. */
@@ -86,12 +201,24 @@ object BrainProtocol {
     const val MAX_SPEECH_CHARS = 80
     const val MAX_TARGET_CHARS = 80
 
-    /** Regular think cadence; ~7.5/min, inside the server's 12/min budget. */
-    const val THINK_INTERVAL_MS = 8_000L
+    /** Regular think cadence: continuous, every 5s (4-6s band). */
+    const val THINK_INTERVAL_MS = 5_000L
 
-    /** Interesting events (typing burst, app change) may think sooner, but
-     *  never more often than this, so the budget still holds. */
-    const val EVENT_MIN_GAP_MS = 6_000L
+    /** Interesting events (typing burst, app change, click) may think
+     *  sooner, but never more often than this. */
+    const val EVENT_MIN_GAP_MS = 3_500L
+
+    /** Server-requested accessibility scans: at most one per this gap,
+     *  so a server that always asks cannot loop the phone. */
+    const val SCAN_MIN_GAP_MS = 8_000L
+
+    /** Screenshots are a rare fallback only: at most one per minute. */
+    const val SCREENSHOT_MIN_GAP_MS = 60_000L
+
+    /** Interaction aggregates are batched and flushed at this cadence. */
+    const val INTERACTION_FLUSH_MS = 15_000L
+    const val MAX_SCAN_ELEMENTS = 300
+    const val MAX_INTERACTIONS_PER_BATCH = 100
 
     /** Even if the server speaks, the phone enforces rarity. */
     const val SPEECH_MIN_GAP_MS = 90_000L
@@ -100,7 +227,8 @@ object BrainProtocol {
 
     private val STRIPPABLE_SUFFIXES = listOf(
         "/v1/devices/register", "/v1/devices/revoke", "/v1/auth/refresh",
-        "/v1/brain/think", "/v1/brain/see", "/v1/events", "/v1/memory",
+        "/v1/brain/think", "/v1/brain/see", "/v1/scan", "/v1/interactions",
+        "/v1/events", "/v1/memory",
         "/v1/personality", "/v1/tts", "/v1/config", "/health", "/v1"
     )
 
@@ -151,7 +279,12 @@ object BrainProtocol {
      * back to "calm", matching the server's own validation.
      */
     fun parseIntent(raw: String): BrainIntent? {
-        val fields = parseJsonObject(raw) ?: return null
+        var fields = parseJsonObject(raw) ?: return null
+        // Tolerate {"ok":true,"intent":{...}} wrappers (scan/see replies).
+        (fields["intent"] as? Map<*, *>)?.let { nested ->
+            @Suppress("UNCHECKED_CAST")
+            fields = nested as Map<String, Any?>
+        }
         val behaviour = (fields["behaviour"] as? String)
             ?.trim()?.lowercase(Locale.US).orEmpty()
         if (behaviour !in ALLOWED_BEHAVIOURS) return null
@@ -162,14 +295,58 @@ object BrainProtocol {
             ?.trim()?.take(MAX_SPEECH_CHARS)?.ifBlank { null }
         val target = (fields["target"] as? String)
             ?.trim()?.take(MAX_TARGET_CHARS)?.ifBlank { null }
+        @Suppress("UNCHECKED_CAST")
+        val safety = fields["safety"] as? Map<String, Any?>
+        // Respect safety.tap_allowed exactly: only an explicit true
+        // keeps the tap. False or missing safety means reach, never tap.
+        val tapAllowed = truthy(safety?.get("tap_allowed"))
         return BrainIntent(
             behaviour = behaviour,
             target = target,
             emotion = emotion,
             speech = speech,
             reason = (fields["reason"] as? String).orEmpty().take(200),
-            source = (fields["source"] as? String).orEmpty().ifBlank { "server" }
+            source = (fields["source"] as? String).orEmpty().ifBlank { "server" },
+            tap = if (tapAllowed) parseTap(fields) else null,
+            requestScan = truthy(fields["request_scan"]) ||
+                truthy(fields["requestScan"]),
+            requestScreenshot = truthy(fields["request_screenshot"]) ||
+                truthy(fields["requestScreenshot"]),
+            goal = (fields["goal"] as? String)
+                ?.trim()?.take(160)?.ifBlank { null },
+            scanReason = (fields["scan_reason"] as? String)
+                ?.trim()?.take(80)?.ifBlank { null },
+            screenshotReason = (fields["screenshot_reason"] as? String)
+                ?.trim()?.take(80)?.ifBlank { null },
+            tapAllowed = tapAllowed,
+            blockedReason = (safety?.get("blocked_reason") as? String)
+                ?.trim()?.take(120)?.ifBlank { null },
+            promptVersion = (fields["prompt_version"] as? String)
+                .orEmpty().trim().take(32),
+            rateLimited = truthy(fields["rate_limited"]),
+            scanUsed = truthy(fields["scan_used"]),
+            scanAgeSeconds = (fields["scan_age_seconds"] as? Number)?.toDouble()
         )
+    }
+
+    private fun truthy(value: Any?): Boolean =
+        value == true || (value as? String)?.trim()?.lowercase(Locale.US) == "true"
+
+    /** tap{label,x,y} object, or flat tap_label/tap_x/tap_y fields. */
+    private fun parseTap(fields: Map<String, Any?>): TapRequest? {
+        @Suppress("UNCHECKED_CAST")
+        val tapMap = (fields["tap"] as? Map<String, Any?>)
+            ?: (fields["tap_suggestion"] as? Map<String, Any?>)
+        val label = ((tapMap?.get("label") as? String)
+            ?: (fields["tap_label"] as? String))
+            ?.trim()?.take(MAX_TARGET_CHARS)?.ifBlank { null }
+        val x = (tapMap?.get("x") as? Number)?.toDouble()
+            ?: (fields["tap_x"] as? Number)?.toDouble()
+        val y = (tapMap?.get("y") as? Number)?.toDouble()
+            ?: (fields["tap_y"] as? Number)?.toDouble()
+        if (label == null && (x == null || y == null)) return null
+        if ((x == null) != (y == null)) return label?.let { TapRequest(it, null, null) }
+        return TapRequest(label, x, y)
     }
 
     /** Parse register/refresh token replies; null if anything is missing. */
@@ -237,15 +414,11 @@ object BrainProtocol {
             append("\"curiosity\":").append(jsonFloat(situation.curiosity)).append(',')
             append("\"typing_activity\":")
                 .append(jsonString(situation.typingActivity.take(12))).append(',')
-            // Extra count/speed fields: current server ignores unknown
-            // fields; they document that only counts are ever sent.
-            append("\"typing_chars_window\":")
-                .append(situation.typingCharsWindow.coerceIn(0, 500)).append(',')
-            append("\"typing_speed_norm\":")
-                .append(jsonFloat(situation.typingSpeedNorm)).append(',')
             append("\"time\":").append(jsonString(situation.timeIso.take(40))).append(',')
             append("\"foreground_app\":")
                 .append(jsonString(situation.foregroundApp.take(80))).append(',')
+            append("\"foreground_app_package\":")
+                .append(jsonString(situation.foregroundAppPackage.take(120))).append(',')
             append("\"visible_elements\":[")
             elements.forEachIndexed { index, element ->
                 if (index > 0) append(',')
@@ -254,6 +427,8 @@ object BrainProtocol {
                 append(",\"y\":").append(element.y)
                 append(",\"w\":").append(element.w.coerceAtLeast(0))
                 append(",\"h\":").append(element.h.coerceAtLeast(0))
+                append(",\"clickable\":").append(element.clickable)
+                append(",\"editable\":").append(element.editable)
                 append('}')
             }
             append("],\"recent_behaviours\":[")
@@ -261,9 +436,28 @@ object BrainProtocol {
                 if (index > 0) append(',')
                 append(jsonString(behaviour.take(32)))
             }
-            append("]}")
+            append("],")
+            append("\"posture\":")
+                .append(jsonString(situation.posture.take(32))).append(',')
+            append("\"fallen\":").append(situation.fallen).append(',')
+            append("\"still_seconds\":")
+                .append(jsonSeconds(situation.stillSeconds)).append(',')
+            append("\"sitting_seconds\":")
+                .append(jsonSeconds(situation.sittingSeconds)).append(',')
+            append("\"screen_width\":")
+                .append(situation.screenWidth.coerceAtLeast(0)).append(',')
+            append("\"screen_height\":")
+                .append(situation.screenHeight.coerceAtLeast(0)).append(',')
+            append("\"allow_tap\":").append(situation.allowTap).append(',')
+            append("\"vision_enabled\":").append(situation.visionEnabled).append(',')
+            append("\"speeches_last_hour\":")
+                .append(situation.speechesLastHour.coerceAtLeast(0))
+            append('}')
         }
     }
+
+    private fun jsonSeconds(value: Float): String =
+        String.format(Locale.US, "%.1f", value.coerceIn(0f, 86_400f))
 
     fun buildRegisterJson(pairingCode: String, deviceName: String): String =
         "{\"pairing_code\":${jsonString(pairingCode)}," +
@@ -271,6 +465,195 @@ object BrainProtocol {
 
     fun buildRefreshJson(refreshToken: String): String =
         "{\"refresh_token\":${jsonString(refreshToken)}}"
+
+
+    // ------------------------------------------------------- scan / see / taps
+
+    /** Generic editable-field hints the server also keeps as labels. */
+    private val SAFE_EDITABLE_HINTS = setOf(
+        "search", "search…", "search...", "খুঁজুন", "অনুসন্ধান"
+    )
+
+    /**
+     * Label safe to send for one element. Callers pass
+     * contentDescription/hint only — never element text. As a second
+     * defence: password labels are always empty, and editable labels
+     * survive only when they are a generic hint (anything else could
+     * be typed content).
+     */
+    fun safeLabel(label: String, editable: Boolean, isPassword: Boolean): String =
+        when {
+            isPassword -> ""
+            editable -> sanitizeLabel(label).takeIf {
+                it.lowercase(Locale.US) in SAFE_EDITABLE_HINTS
+            }.orEmpty()
+            else -> sanitizeLabel(label)
+        }
+
+    fun safeElementLabel(element: ElementSummary): String =
+        safeLabel(element.label, element.editable, element.password)
+
+    /** Server scan-reason allowlist; map think scan_reason onto it. */
+    fun normalizeScanReason(reason: String?): String = when (
+        reason?.trim()?.lowercase(Locale.US)
+    ) {
+        "app_changed", "app_change" -> "app_change"
+        "manual" -> "manual"
+        "startup" -> "startup"
+        else -> "requested"
+    }
+
+    /**
+     * POST /v1/scan body (exact server fields): accessibility-tree
+     * snapshot, labels contentDescription/hint only, capped at
+     * [MAX_SCAN_ELEMENTS] with [truncated] set when the cap bites.
+     */
+    fun buildScanJson(
+        reason: String?,
+        foregroundApp: String,
+        appPackage: String,
+        screenWidth: Int,
+        screenHeight: Int,
+        truncated: Boolean,
+        elements: List<ElementSummary>
+    ): String {
+        val safe = elements
+            .map { it.copy(label = safeElementLabel(it)) }
+            .filter { it.w > 0 && it.h > 0 }
+        val capped = safe.take(MAX_SCAN_ELEMENTS)
+        return buildString {
+            append("{\"reason\":")
+                .append(jsonString(normalizeScanReason(reason))).append(',')
+            append("\"foreground_app\":")
+                .append(jsonString(foregroundApp.take(120))).append(',')
+            append("\"app_package\":")
+                .append(jsonString(appPackage.take(120))).append(',')
+            append("\"screen_width\":").append(screenWidth.coerceAtLeast(0)).append(',')
+            append("\"screen_height\":").append(screenHeight.coerceAtLeast(0)).append(',')
+            append("\"truncated\":")
+                .append(truncated || safe.size > MAX_SCAN_ELEMENTS).append(',')
+            append("\"elements\":[")
+            capped.forEachIndexed { index, element ->
+                if (index > 0) append(',')
+                append("{\"label\":").append(jsonString(element.label))
+                append(",\"x\":").append(element.x)
+                append(",\"y\":").append(element.y)
+                append(",\"w\":").append(element.w.coerceAtLeast(0))
+                append(",\"h\":").append(element.h.coerceAtLeast(0))
+                append(",\"role\":").append(
+                    jsonString(element.role.ifBlank { element.className }.take(60))
+                )
+                append(",\"view_id\":").append(jsonString(element.viewId.take(80)))
+                append(",\"clickable\":").append(element.clickable)
+                append(",\"editable\":").append(element.editable)
+                append(",\"is_password\":").append(element.password)
+                append(",\"enabled\":").append(element.enabled)
+                append(",\"visible\":").append(element.visible)
+                append(",\"depth\":").append(element.depth.coerceIn(0, 64))
+                append('}')
+            }
+            append("]}")
+        }
+    }
+
+    /**
+     * POST /v1/brain/see body (exact server fields): one screenshot as
+     * a data URI, rare fallback only. Both permission flags must be
+     * true or the server refuses (403) — callers check the eyes toggle
+     * before capturing; this builder just states it honestly.
+     */
+    fun buildSeeJson(
+        jpegBase64: String,
+        permissionGranted: Boolean,
+        visionEnabled: Boolean,
+        situation: SituationSnapshot
+    ): String {
+        val dataUri = if (jpegBase64.startsWith("data:image/")) {
+            jpegBase64
+        } else {
+            "data:image/jpeg;base64,$jpegBase64"
+        }
+        return buildString {
+            append("{\"image_data_uri\":").append(jsonString(dataUri)).append(',')
+            append("\"permission_granted\":").append(permissionGranted).append(',')
+            append("\"vision_enabled\":").append(visionEnabled).append(',')
+            append("\"situation\":").append(buildSituationJson(situation))
+            append('}')
+        }
+    }
+
+    val INTERACTION_TYPES: Set<String> = setOf(
+        "app_change", "click", "focus", "scroll", "typing", "window"
+    )
+
+    /**
+     * POST /v1/interactions body (exact server fields): at most
+     * [MAX_INTERACTIONS_PER_BATCH] events. Typing is a count only;
+     * password-field click/focus events are dropped entirely, and
+     * element labels are re-vetted here (hint/contentDescription only,
+     * editable only as a generic hint).
+     */
+    fun buildInteractionsJson(events: List<InteractionEvent>): String {
+        val safe = events
+            .filter { it.type in INTERACTION_TYPES }
+            .filterNot {
+                it.element?.isPassword == true && it.type in setOf("click", "focus")
+            }
+            .take(MAX_INTERACTIONS_PER_BATCH)
+        return buildString {
+            append("{\"events\":[")
+            safe.forEachIndexed { index, event ->
+                if (index > 0) append(',')
+                append("{\"type\":").append(jsonString(event.type))
+                append(",\"ts_ms\":").append(event.tsMs.coerceAtLeast(0L))
+                append(",\"app_package\":")
+                    .append(jsonString(event.appPackage.take(120)))
+                append(",\"app_label\":")
+                    .append(jsonString(event.appLabel.take(120)))
+                append(",\"from_app\":").append(jsonNullableString(event.fromApp, 120))
+                append(",\"to_app\":").append(jsonNullableString(event.toApp, 120))
+                append(",\"element\":")
+                val element = event.element?.takeIf { !it.isPassword }
+                if (element == null) {
+                    append("null")
+                } else {
+                    append("{\"label\":").append(
+                        jsonString(
+                            safeLabel(element.label, element.editable, false)
+                        )
+                    )
+                    append(",\"x\":").append(element.x)
+                    append(",\"y\":").append(element.y)
+                    append(",\"w\":").append(element.w.coerceAtLeast(0))
+                    append(",\"h\":").append(element.h.coerceAtLeast(0))
+                    append(",\"clickable\":").append(element.clickable)
+                    append(",\"editable\":").append(element.editable)
+                    append(",\"is_password\":false}")
+                }
+                append(",\"count\":")
+                    .append(event.count?.coerceIn(0, 100_000)?.toString() ?: "null")
+                append(",\"direction\":").append(
+                    jsonNullableString(
+                        event.direction?.lowercase(Locale.US)
+                            ?.takeIf { it in setOf("up", "down", "left", "right") },
+                        12
+                    )
+                )
+                append(",\"delta_y\":")
+                    .append(event.deltaY?.coerceIn(-100_000, 100_000)?.toString() ?: "null")
+                append(",\"window_type\":")
+                    .append(jsonNullableString(event.windowType, 40))
+                append(",\"element_count\":")
+                    .append(event.elementCount?.coerceIn(0, 100_000)?.toString() ?: "null")
+                append('}')
+            }
+            append("]}")
+        }
+    }
+
+    private fun jsonNullableString(value: String?, maxChars: Int): String =
+        value?.trim()?.take(maxChars)?.ifBlank { null }
+            ?.let { jsonString(it) } ?: "null"
 
     // ------------------------------------------------------------- scheduling
 
@@ -281,9 +664,9 @@ object BrainProtocol {
      */
     fun thinkBackoffMs(consecutiveFailures: Int): Long = when {
         consecutiveFailures <= 0 -> THINK_INTERVAL_MS
-        consecutiveFailures == 1 -> 12_000L
-        consecutiveFailures == 2 -> 24_000L
-        consecutiveFailures == 3 -> 45_000L
+        consecutiveFailures == 1 -> 10_000L
+        consecutiveFailures == 2 -> 20_000L
+        consecutiveFailures == 3 -> 40_000L
         else -> 60_000L
     }
 

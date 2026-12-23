@@ -12,8 +12,9 @@ import kotlin.math.abs
 /**
  * Turns a server intent into something the body can do: a MotionEngine
  * [Behaviour], a target spot on a real screen element, and a gentle nudge
- * to the local inner state. Movement only — nothing here can click, type
- * or open an app, whatever the server asks for.
+ * to the local inner state. A server tap request becomes a REACH toward
+ * the point here; the actual gesture is decided later by TapSafety in
+ * the overlay, after he has walked/reached there.
  */
 object IntentMapping {
 
@@ -52,7 +53,14 @@ object IntentMapping {
         "lie_down" to Behaviour.LIE_DOWN,
         "hide" to Behaviour.HIDE,
         "follow_finger" to Behaviour.FOLLOW_FINGER,
-        "idle" to Behaviour.IDLE
+        "idle" to Behaviour.IDLE,
+        // V2 behaviours
+        "explore" to Behaviour.EXPLORE,
+        "wander" to Behaviour.WANDER,
+        "get_up" to Behaviour.GET_UP,
+        // A tap intention walks/reaches first; the gesture itself is
+        // scheduled separately and only if safety allows it.
+        "tap" to Behaviour.REACH
     )
 
     fun mapBehaviour(serverName: String): Behaviour? =
@@ -62,20 +70,26 @@ object IntentMapping {
     fun serverName(behaviour: Behaviour): String = when (behaviour) {
         Behaviour.SIT_DANGLE -> "dangle"
         Behaviour.POKE_REACT -> "wave"
-        Behaviour.GET_UP -> "wake_up"
+        Behaviour.GET_UP -> "get_up"
         Behaviour.FALL -> "stumble"
         Behaviour.BALANCE -> "tiptoe"
+        Behaviour.EXPLORE -> "explore"
+        Behaviour.WANDER -> "wander"
         Behaviour.DANGLE -> "dangle"
         else -> behaviour.name.lowercase(Locale.US)
     }
 
     /** How long a server intention holds before the reflex brain resumes. */
     fun durationSeconds(behaviour: Behaviour): Float = when (behaviour) {
-        Behaviour.SLEEP -> 25f
+        Behaviour.SLEEP -> 20f
+        // Sit-like poses are capped well under the 20s watchdog so a
+        // repeated "sit" from the server can never pin him down.
         Behaviour.SIT, Behaviour.SIT_DANGLE, Behaviour.SWING,
-        Behaviour.LIE_DOWN, Behaviour.SULK -> 10f
+        Behaviour.LIE_DOWN, Behaviour.SULK -> 8f
         Behaviour.WALK, Behaviour.RUN, Behaviour.CLIMB,
-        Behaviour.CRAWL, Behaviour.TIPTOE -> 12f
+        Behaviour.CRAWL, Behaviour.TIPTOE, Behaviour.WANDER -> 12f
+        Behaviour.EXPLORE -> 10f
+        Behaviour.GET_UP -> 1.6f
         Behaviour.WATCH_TYPING -> 6f
         Behaviour.DANCE -> 7f
         Behaviour.HANG -> 8f
@@ -181,7 +195,8 @@ object IntentMapping {
 
     private val TRAVEL_WITHOUT_TARGET = setOf(
         Behaviour.WALK, Behaviour.RUN, Behaviour.TIPTOE,
-        Behaviour.CRAWL, Behaviour.ROLL, Behaviour.CLIMB
+        Behaviour.CRAWL, Behaviour.ROLL, Behaviour.CLIMB,
+        Behaviour.EXPLORE, Behaviour.WANDER
     )
 
     /**
