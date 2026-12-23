@@ -59,6 +59,11 @@ class OxaAccessibilityService : AccessibilityService() {
     fun livingPermissions(): LivingPermissions =
         living?.permissions ?: LivingPrefs.load(this)
 
+    /** Brain-server settings changed in the app; apply them live. */
+    fun refreshBrainSettings() {
+        living?.refreshBrainSettings()
+    }
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         // The task engine polls a fresh snapshot each step. For the
         // living figure we only forward activity signals: typing counts

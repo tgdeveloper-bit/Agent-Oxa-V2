@@ -71,7 +71,8 @@ object SettingsStore {
         return generator.generateKey()
     }
 
-    private fun encrypt(plain: String): String {
+    /** Shared with BrainSettingsStore: same KeyStore key, same format. */
+    internal fun encrypt(plain: String): String {
         if (plain.isEmpty()) return ""
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, secretKey())
@@ -80,7 +81,7 @@ object SettingsStore {
             Base64.encodeToString(cipherText, Base64.NO_WRAP)
     }
 
-    private fun decrypt(stored: String): String {
+    internal fun decrypt(stored: String): String {
         if (stored.isEmpty() || !stored.contains(":")) return ""
         return try {
             val (ivPart, dataPart) = stored.split(":", limit = 2)

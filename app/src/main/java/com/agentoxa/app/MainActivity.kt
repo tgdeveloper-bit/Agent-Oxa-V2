@@ -37,6 +37,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -46,9 +47,14 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.agentoxa.app.brain.BrainLinkStatus
+import com.agentoxa.app.brain.BrainProtocol
+import com.agentoxa.app.brain.BrainServerClient
+import com.agentoxa.app.brain.BrainSettingsStore
 import com.agentoxa.app.living.LivingPermissions
 import com.agentoxa.app.living.LivingPrefs
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -90,6 +96,33 @@ private fun OxaScreen() {
     var accessibilityOn by remember { mutableStateOf(OxaAccessibilityService.isConnected) }
     var livingPermissions by remember { mutableStateOf(LivingPrefs.load(context)) }
 
+    // Brain server (শরীর ফোনে, মন সার্ভারে). URL/code are typed by
+    // Mr Dulal here; code + tokens are stored encrypted on the phone.
+    val initialBrain = remember { BrainSettingsStore.load(context) }
+    var brainUrl by remember { mutableStateOf(initialBrain.baseUrl) }
+    var brainCode by remember { mutableStateOf(initialBrain.pairingCode) }
+    var brainEnabled by remember { mutableStateOf(initialBrain.brainEnabled) }
+    var brainSpeech by remember { mutableStateOf(initialBrain.speechEnabled) }
+    var brainVision by remember { mutableStateOf(initialBrain.visionEnabled) }
+    var brainNote by remember { mutableStateOf("") }
+    val uiScope = rememberCoroutineScope()
+
+    fun persistBrainSettings(
+        enabled: Boolean = brainEnabled,
+        speech: Boolean = brainSpeech,
+        vision: Boolean = brainVision
+    ) {
+        BrainSettingsStore.saveUserSettings(
+            context,
+            BrainProtocol.normalizeBaseUrl(brainUrl) ?: brainUrl.trim(),
+            brainCode,
+            enabled,
+            speech,
+            vision
+        )
+        OxaAccessibilityService.instance?.refreshBrainSettings()
+    }
+
     fun updateLiving(updated: LivingPermissions) {
         livingPermissions = updated
         LivingPrefs.save(context, updated)
@@ -97,6 +130,7 @@ private fun OxaScreen() {
     }
 
     LaunchedEffect(Unit) {
+        BrainLinkStatus.refreshFromSettings(context)
         while (true) {
             accessibilityOn = OxaAccessibilityService.isConnected
             delay(1_000)
@@ -321,6 +355,155 @@ private fun OxaScreen() {
             }
         }
 
+
+        Card(
+            colors = CardDefaults.cardColors(containerColor = Color(0xFF1B2342)),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text("সার্ভার মস্তিষ্ক (Brain Server)", fontSize = 19.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    "শরীর এই ফোনে, মন আপনার সার্ভারে। সার্ভার শুধু নড়াচড়ার " +
+                        "সিদ্ধান্ত নেবে — ক্লিক, টাইপ বা অ্যাপ খোলা এখনো নয়। " +
+                        "কোড আর টোকেন শুধু এই ফোনেই সুরক্ষিতভাবে (encrypted) থাকবে। " +
+                        "সার্ভার বন্ধ থাকলে ও নিজের বুদ্ধিতেই চলবে, থামবে না।",
+                    fontSize = 13.sp,
+                    color = Color(0xFFC9C4E8)
+                )
+                Text(BrainLinkStatus.statusBn.value, fontWeight = FontWeight.SemiBold)
+                OutlinedTextField(
+                    value = brainUrl,
+                    onValueChange = { brainUrl = it },
+                    label = { Text("Brain server-এর ঠিকানা") },
+                    placeholder = { Text("https://your-brain.onrender.com") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = brainCode,
+                    onValueChange = { brainCode = it },
+                    label = { Text("জোড়া দেওয়ার কোড (pairing code)") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Button(
+                        onClick = {
+                            val normalized = BrainProtocol.normalizeBaseUrl(brainUrl)
+                            if (normalized == null) {
+                                brainNote = "ঠিকানাটা ঠিক মনে হচ্ছে না। " +
+                                    "https:// দিয়ে পুরো ঠিকানা দিন।"
+                            } else if (brainCode.isBlank()) {
+                                brainNote = "জোড়া দেওয়ার কোডটা লিখুন।"
+                            } else {
+                                brainUrl = normalized
+                                persistBrainSettings()
+                                BrainLinkStatus.busy.value = true
+                                brainNote = "জোড়া দেওয়া হচ্ছে… সার্ভার ঘুমিয়ে থাকলে একটু সময় লাগতে পারে।"
+                                uiScope.launch {
+                                    try {
+                                        BrainServerClient(context)
+                                            .register(normalized, brainCode)
+                                        brainNote = "হয়ে গেছে! এখন ও সার্ভারের মন নিয়ে চলবে।"
+                                    } catch (e: Exception) {
+                                        brainNote = e.message
+                                            ?: "জোড়া দেওয়া যায়নি। আবার চেষ্টা করুন।"
+                                    } finally {
+                                        BrainLinkStatus.busy.value = false
+                                        BrainLinkStatus.refreshFromSettings(context)
+                                        OxaAccessibilityService.instance
+                                            ?.refreshBrainSettings()
+                                    }
+                                }
+                            }
+                        },
+                        enabled = !BrainLinkStatus.busy.value &&
+                            brainUrl.isNotBlank() && brainCode.isNotBlank(),
+                        modifier = Modifier.weight(1f)
+                    ) { Text("জোড়া দিন (pair)") }
+                    OutlinedButton(
+                        onClick = {
+                            BrainLinkStatus.busy.value = true
+                            uiScope.launch {
+                                try {
+                                    BrainServerClient(context).unpair()
+                                    brainCode = ""
+                                    brainNote = "জোড়া খুলে দেওয়া হয়েছে। " +
+                                        "ও এখন নিজের বুদ্ধিতে চলবে।"
+                                } catch (e: Exception) {
+                                    brainNote = e.message
+                                        ?: "জোড়া খোলা যায়নি। আবার চেষ্টা করুন।"
+                                } finally {
+                                    BrainLinkStatus.busy.value = false
+                                    BrainLinkStatus.refreshFromSettings(context)
+                                    OxaAccessibilityService.instance
+                                        ?.refreshBrainSettings()
+                                }
+                            }
+                        },
+                        enabled = !BrainLinkStatus.busy.value &&
+                            BrainLinkStatus.paired.value,
+                        modifier = Modifier.weight(1f)
+                    ) { Text("জোড়া খুলুন (unpair)") }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("সার্ভার মস্তিষ্ক চালু")
+                    Switch(
+                        checked = brainEnabled,
+                        onCheckedChange = {
+                            brainEnabled = it
+                            persistBrainSettings(enabled = it)
+                        }
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("মাঝে মাঝে কথা বলতে পারবে (খুব কম)")
+                    Switch(
+                        checked = brainSpeech,
+                        onCheckedChange = {
+                            brainSpeech = it
+                            persistBrainSettings(speech = it)
+                        }
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("চোখে দেখা (vision)")
+                    Switch(
+                        checked = brainVision,
+                        onCheckedChange = {
+                            brainVision = it
+                            persistBrainSettings(vision = it)
+                        }
+                    )
+                }
+                Text(
+                    "Vision এখন শুধু সুইচটাই আছে — এই সংস্করণে কোনো ছবি " +
+                        "(screenshot) সার্ভারে পাঠানো হয় না। ঠিকানা https:// " +
+                        "হতে হবে; http:// হলে Android আটকে দিতে পারে।",
+                    fontSize = 13.sp,
+                    color = Color(0xFFC9C4E8)
+                )
+                if (brainNote.isNotBlank()) {
+                    Text(brainNote, color = Color(0xFF22D3EE))
+                }
+            }
+        }
+
         AgentEngine.pendingQuestionBn.value?.let { question ->
             Card(
                 colors = CardDefaults.cardColors(containerColor = Color(0xFF33235E)),
@@ -391,7 +574,7 @@ private fun OxaScreen() {
                 modifier = Modifier.padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Text("মস্তিষ্কের সেটিংস", fontSize = 19.sp, fontWeight = FontWeight.Bold)
+                Text("কাজের মস্তিষ্কের সেটিংস (প্রক্সি)", fontSize = 19.sp, fontWeight = FontWeight.Bold)
                 Text(
                     "আপনার Groq প্রক্সি সার্ভারের ঠিকানা প্রতি লাইনে একটি করে বসান (সর্বোচ্চ ৬টি)। চাবিটি শুধু এই ফোনেই সুরক্ষিতভাবে থাকবে।",
                     fontSize = 13.sp,

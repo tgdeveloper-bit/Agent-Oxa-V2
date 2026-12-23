@@ -80,3 +80,32 @@ He reacts to typing speed/counts only — typed content and passwords
 are never read or stored. Version 1 does not click, type, open apps or
 perform tasks. Toggles (overlay / typing reaction / wandering) are in
 the app under "জীবন্ত Oxa"; he cannot change his own permissions.
+
+## Brain server wiring (0.3.0-brain-v1)
+
+শরীর ফোনে, মন সার্ভারে — the body stays on the phone, the mind can live
+on Mr Dulal's brain server (`agent-oxa-brain-server`). In the app under
+"সার্ভার মস্তিষ্ক (Brain Server)" he types the server URL and pairing code
+himself; the code and the device tokens are stored encrypted on the
+phone only, never hardcoded. Pair/unpair buttons and a live status line
+are on that card, with toggles for brain on/off, rare speech (default
+off) and vision (default off; toggle only in this version — no
+screenshot is ever sent).
+
+Every ~8 seconds, or sooner on a typing burst / app change, the phone
+sends a situation snapshot — mood/energy numbers, typing counts and
+speed bucket, foreground package, and a capped list of visible element
+labels + bounds — and applies the returned intent
+`{behaviour, target, emotion, speech}` to the figure: walk/climb/sit/
+hang to the named element, emotion nudges his inner state, speech only
+if the toggle is on and the server actually said something (rare, and
+rate-limited on the phone too). Typed content and passwords are never
+sent; editable fields appear only as a generic `input-field` spot.
+Offline or server down, the local instinct brain keeps him alive and
+retries back off — he never freezes. Server intents move the body only:
+no clicking, typing or app-opening in this version.
+
+Pairing steps: deploy the brain server, then in the app enter its
+`https://` URL + the `PAIRING_CODE` value set on the server, tap
+"জোড়া দিন (pair)", and check the status line shows the device id and
+the latest thought (`শেষ ভাবনা …`).
