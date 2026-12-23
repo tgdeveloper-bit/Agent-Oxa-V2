@@ -63,7 +63,7 @@ class LivingFigureView(context: Context) : View(context) {
         strokeJoin = Paint.Join.ROUND
     }
     private val outlinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(210, 255, 255, 255)
+        color = Color.argb(150, 255, 255, 255)
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
@@ -93,7 +93,9 @@ class LivingFigureView(context: Context) : View(context) {
         super.onDraw(canvas)
         val currentPose = pose ?: return
         val density = resources.displayMetrics.density
-        val lineWidth = (5.5f * density).coerceAtLeast(6f)
+        // Stroke scales with the figure, not a fixed fat line: at the
+        // 105dp default this is ~3.5dp, like the avatar's limbs.
+        val lineWidth = (headRadiusPx * 0.36f).coerceIn(2.5f * density, 5f * density)
 
         // Shadow on the surface below him; shrinks as he rises.
         val feetLocal = local(
@@ -140,7 +142,7 @@ class LivingFigureView(context: Context) : View(context) {
         // then the coloured body. Head is a hollow circle: stroke only,
         // empty inside, exactly like the orange avatar.
         for (paint in listOf(outlinePaint, bodyPaint)) {
-            paint.strokeWidth = if (paint === outlinePaint) lineWidth + 5f * density else lineWidth
+            paint.strokeWidth = if (paint === outlinePaint) lineWidth + 1.8f * density else lineWidth
             paint.style = Paint.Style.STROKE
             for (bone in BONES) {
                 if (bone.to == Joint.HEAD) continue // head is a hollow circle

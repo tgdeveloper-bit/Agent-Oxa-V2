@@ -61,12 +61,20 @@ object BrainClient {
 
     private class RateLimitedException(message: String) : IOException(message)
 
-    private fun chatUrl(endpoint: String): String {
+    /**
+     * Mr Dulal's Groq proxy (sadinhossain139-max/Groq) serves
+     * POST /chat/completions with no /v1 prefix; the model is overwritten
+     * server-side. Normalise whatever shape was pasted in settings to that
+     * route: bare host, trailing /v1, or a full /v1/chat/completions URL.
+     */
+    internal fun chatUrl(endpoint: String): String {
         val base = endpoint.trim().trimEnd('/')
         return when {
+            base.endsWith("/v1/chat/completions") ->
+                base.removeSuffix("/v1/chat/completions") + "/chat/completions"
             base.endsWith("/chat/completions") -> base
-            base.endsWith("/v1") -> "$base/chat/completions"
-            else -> "$base/v1/chat/completions"
+            base.endsWith("/v1") -> base.removeSuffix("/v1") + "/chat/completions"
+            else -> "$base/chat/completions"
         }
     }
 
@@ -82,6 +90,10 @@ object BrainClient {
             doOutput = true
             setRequestProperty("Content-Type", "application/json")
             if (apiKey.isNotBlank()) {
+                // The Groq proxy checks x-proxy-key; Bearer is kept too so
+                // OpenAI-compatible endpoints still work. Sending both is
+                // harmless — each server reads the header it knows.
+                setRequestProperty("x-proxy-key", apiKey)
                 setRequestProperty("Authorization", "Bearer $apiKey")
             }
         }

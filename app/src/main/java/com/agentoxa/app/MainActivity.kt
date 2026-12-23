@@ -46,7 +46,6 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.agentoxa.app.living.FigureColour
 import com.agentoxa.app.living.LivingPermissions
 import com.agentoxa.app.living.LivingPrefs
 import kotlinx.coroutines.delay
@@ -293,35 +292,8 @@ private fun OxaScreen() {
                             )
                         )
                     },
-                    valueRange = 0.7f..1.4f
+                    valueRange = 0.65f..1.25f
                 )
-                Text("রং", fontSize = 13.sp)
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    for (colour in FigureColour.values()) {
-                        OutlinedButton(
-                            onClick = {
-                                updateLiving(
-                                    livingPermissions.copy(
-                                        appearance = livingPermissions.appearance
-                                            .copy(colour = colour)
-                                    )
-                                )
-                            }
-                        ) {
-                            Text(
-                                if (livingPermissions.appearance.colour == colour) {
-                                    "✓ " + colour.bengaliName
-                                } else {
-                                    colour.bengaliName
-                                },
-                                fontSize = 11.sp
-                            )
-                        }
-                    }
-                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween

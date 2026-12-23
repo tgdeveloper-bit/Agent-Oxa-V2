@@ -251,18 +251,22 @@ class MotionEngine(figureHeight: Float) {
     private fun locomotion(feet: Vec2, input: MotionInput, speedFactor: Float): Pose {
         val p = proportions
         val running = input.behaviour == Behaviour.RUN || speedFactor > 0.85f
-        val stride = p.legLength * lerp(0.42f, 0.95f, speedFactor.clamp(0f, 1f))
-        val lift = p.legLength * lerp(0.10f, 0.34f, speedFactor.clamp(0f, 1f))
+        // Modest stride/lift: the old values threw the passing knee
+        // far forward of its foot, crossing the other leg into an X.
+        val stride = p.legLength * lerp(0.30f, 0.62f, speedFactor.clamp(0f, 1f))
+        val lift = p.legLength * lerp(0.025f, 0.10f, speedFactor.clamp(0f, 1f))
         val phase = gaitPhase
         val bob = abs(sin(phase)) * p.totalHeight * if (running) 0.055f else 0.028f
         val lean = lerp(0.06f, 0.34f, speedFactor.clamp(0f, 1f)) +
             input.excitement * 0.05f
 
-        fun foot(phaseOffset: Float): Vec2 {
+        fun foot(phaseOffset: Float, side: Float): Vec2 {
             val swing = sin(phase + phaseOffset)
             val liftAmount = maxOf(0f, cos(phase + phaseOffset)) * lift
+            // Each foot keeps its own side of the centreline, so legs
+            // pass each other instead of crossing into an X.
             return Vec2(
-                feet.x + swing * stride * input.facing,
+                feet.x + swing * stride * input.facing + side * p.totalHeight * 0.045f,
                 feet.y - liftAmount
             )
         }
@@ -270,7 +274,7 @@ class MotionEngine(figureHeight: Float) {
             val swing = sin(phase + phaseOffset) * stride * 0.55f
             val pump = if (running) abs(cos(phase + phaseOffset)) * p.totalHeight * 0.08f else 0f
             return Vec2(
-                feet.x + swing * input.facing + side * p.totalHeight * 0.05f,
+                feet.x + swing * input.facing + side * p.totalHeight * 0.11f,
                 feet.y - p.totalHeight * lerp(0.40f, 0.52f, speedFactor.clamp(0f, 1f)) - pump
             )
         }
@@ -278,12 +282,12 @@ class MotionEngine(figureHeight: Float) {
             standingParams(
                 feet = feet,
                 input = input,
-                pelvisDrop = -bob + p.totalHeight * 0.02f,
+                pelvisDrop = -bob - p.totalHeight * 0.01f,
                 torsoLean = lean,
                 footSpread = 0.10f,
                 handL = hand(PI.toFloat(), -1f),
                 handR = hand(0f, 1f)
-            ).copy(footL = foot(0f), footR = foot(PI.toFloat()))
+            ).copy(footL = foot(0f, -1f), footR = foot(PI.toFloat(), 1f))
         )
     }
 

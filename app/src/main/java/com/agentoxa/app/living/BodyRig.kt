@@ -64,15 +64,17 @@ data class BodyProportions(
             val h = heightPx.coerceAtLeast(60f)
             return BodyProportions(
                 totalHeight = h,
-                headRadius = h * 0.115f,
-                neckLength = h * 0.045f,
-                torsoLength = h * 0.30f,
-                shoulderWidth = h * 0.16f,
-                hipWidth = h * 0.11f,
-                upperArm = h * 0.17f,
-                forearm = h * 0.16f,
-                thigh = h * 0.25f,
-                shin = h * 0.24f
+                // Alan Becker proportions: head clearly round but not
+                // huge, long torso, legs about half the height.
+                headRadius = h * 0.095f,
+                neckLength = h * 0.030f,
+                torsoLength = h * 0.32f,
+                shoulderWidth = h * 0.08f, // side view: arms attach near one point
+                hipWidth = h * 0.05f, // side view: legs attach near one point, no wide X
+                upperArm = h * 0.16f,
+                forearm = h * 0.15f,
+                thigh = h * 0.26f,
+                shin = h * 0.25f
             )
         }
     }
@@ -228,14 +230,20 @@ class PoseBuilder(private val proportions: BodyProportions) {
         val shoulderAxis = torsoDir.perpendicular()
         val shoulderLift = torsoDir * (params.shrug.clamp(0f, 1f) * p.totalHeight * 0.03f)
         val breathExpand = 1f + params.breath.clamp(0f, 1f) * 0.06f
-        val shoulderL = chest + shoulderAxis * (p.shoulderWidth * 0.5f * breathExpand) + shoulderLift
-        val shoulderR = chest - shoulderAxis * (p.shoulderWidth * 0.5f * breathExpand) + shoulderLift
+        // Screen-side convention: L is the -x side, R is the +x side,
+        // matching handL/footL targets in the motion layer. The old
+        // assignment put SHOULDER_L/HIP_L on +x while targets were -x,
+        // so every limb crossed the body into an X (phone screenshot).
+        val shoulderL = chest - shoulderAxis * (p.shoulderWidth * 0.5f * breathExpand) + shoulderLift
+        val shoulderR = chest + shoulderAxis * (p.shoulderWidth * 0.5f * breathExpand) + shoulderLift
         pose[Joint.SHOULDER_L] = shoulderL
         pose[Joint.SHOULDER_R] = shoulderR
 
-        // Arms: elbows bend backward relative to facing.
-        val armL = TwoBoneIk.solve(shoulderL, p.upperArm, p.forearm, params.handL, bendDirection = -facing)
-        val armR = TwoBoneIk.solve(shoulderR, p.upperArm, p.forearm, params.handR, bendDirection = -facing)
+        // Arms: elbows bend backward relative to facing. In screen
+        // coords (y down) a downward limb with bend +facing puts the
+        // middle joint behind the body; -facing folds it forward.
+        val armL = TwoBoneIk.solve(shoulderL, p.upperArm, p.forearm, params.handL, bendDirection = facing)
+        val armR = TwoBoneIk.solve(shoulderR, p.upperArm, p.forearm, params.handR, bendDirection = facing)
         pose[Joint.ELBOW_L] = armL.middle
         pose[Joint.WRIST_L] = armL.end
         pose[Joint.ELBOW_R] = armR.middle
@@ -243,12 +251,13 @@ class PoseBuilder(private val proportions: BodyProportions) {
 
         // Hips and legs: knees bend forward relative to facing.
         val hipAxis = Vec2(1f, 0f)
-        val hipL = params.pelvis + hipAxis * (p.hipWidth * 0.5f)
-        val hipR = params.pelvis - hipAxis * (p.hipWidth * 0.5f)
+        val hipL = params.pelvis - hipAxis * (p.hipWidth * 0.5f)
+        val hipR = params.pelvis + hipAxis * (p.hipWidth * 0.5f)
         pose[Joint.HIP_L] = hipL
         pose[Joint.HIP_R] = hipR
-        val legL = TwoBoneIk.solve(hipL, p.thigh, p.shin, params.footL, bendDirection = facing)
-        val legR = TwoBoneIk.solve(hipR, p.thigh, p.shin, params.footR, bendDirection = facing)
+        // Knees bend forward: -facing in y-down screen coords.
+        val legL = TwoBoneIk.solve(hipL, p.thigh, p.shin, params.footL, bendDirection = -facing)
+        val legR = TwoBoneIk.solve(hipR, p.thigh, p.shin, params.footR, bendDirection = -facing)
         pose[Joint.KNEE_L] = legL.middle
         pose[Joint.ANKLE_L] = legL.end
         pose[Joint.KNEE_R] = legR.middle

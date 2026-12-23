@@ -52,11 +52,17 @@ enum class FigureColour(val argb: Int, val bengaliName: String) {
 /** How he looks: colour, size and optional motion trails. */
 data class Appearance(
     val colour: FigureColour = FigureColour.ORANGE,
-    /** 0.7 small .. 1.4 big, relative to the default height. */
+    /** 0.65 small .. 1.25 big, relative to the default height. */
     val sizeScale: Float = 1f,
     val motionTrails: Boolean = false
 ) {
-    fun clamped(): Appearance = copy(sizeScale = sizeScale.clamp(0.7f, 1.4f))
+    // One look everywhere: orange hollow head, in his own app and
+    // over other apps alike. A saved non-orange colour from an
+    // earlier build is normalised back to orange on load.
+    fun clamped(): Appearance = copy(
+        colour = FigureColour.ORANGE,
+        sizeScale = sizeScale.clamp(0.65f, 1.25f)
+    )
 }
 
 /** Which part of him the user touched, for poke reactions. */

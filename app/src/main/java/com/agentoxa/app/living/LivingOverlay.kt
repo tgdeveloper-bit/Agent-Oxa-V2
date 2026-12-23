@@ -23,7 +23,7 @@ class LivingOverlay(
 ) {
     private val handler = Handler(Looper.getMainLooper())
     private val density = context.resources.displayMetrics.density
-    private var figureHeight = 150f * density
+    private var figureHeight = DEFAULT_HEIGHT_DP * density
 
     private val brain: LocalInstinctBrain = LocalInstinctBrain()
     private var motion = MotionEngine(figureHeight)
@@ -57,7 +57,7 @@ class LivingOverlay(
     fun start() {
         if (running || !permissions.overlayEnabled) return
         brain.personality = permissions.personality
-        figureHeight = 150f * density * permissions.appearance.sizeScale
+        figureHeight = DEFAULT_HEIGHT_DP * density * permissions.appearance.sizeScale
         motion = MotionEngine(figureHeight)
         val metrics = context.resources.displayMetrics
         world = WorldMap.empty(
@@ -453,6 +453,10 @@ class LivingOverlay(
     }
 
     companion object {
+        /** Default standing height. 150dp filled a quarter of the
+         *  phone screen in Mr Dulal's screenshot; ~105dp reads as a
+         *  small living figure standing on the UI. */
+        const val DEFAULT_HEIGHT_DP = 105f
         private const val WORLD_REFRESH_MS = 700L
         private const val BRAIN_TICK_MS = 280L
     }

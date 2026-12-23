@@ -380,4 +380,110 @@ class LivingFigureTest {
         }
     }
 
+    // ---- Pose sanity (Mr Dulal phone screenshots, 2026-12-23) ----
+
+    private fun standingPose(facing: Float = 1f): Pose {
+        val motion = MotionEngine(300f)
+        return motion.pose(
+            Vec2(500f, 1000f),
+            MotionInput(Behaviour.IDLE, 0f, 0f, facing, 0f, grounded = true),
+            dt = 0.016f
+        )
+    }
+
+    @Test
+    fun standingFeetApartAndNotCrossed() {
+        val pose = standingPose()
+        val separation = pose[Joint.ANKLE_R].x - pose[Joint.ANKLE_L].x
+        assertTrue("feet apart, parallel: $separation", separation > 300f * 0.10f)
+        assertTrue(pose[Joint.HIP_L].x < pose[Joint.HIP_R].x)
+        assertTrue(pose[Joint.SHOULDER_L].x < pose[Joint.SHOULDER_R].x)
+        assertTrue(pose[Joint.WRIST_L].x < pose[Joint.WRIST_R].x)
+    }
+
+    @Test
+    fun kneesBendForwardElbowsBackward() {
+        for (facing in listOf(1f, -1f)) {
+            val pose = standingPose(facing)
+            for ((hip, knee, ankle) in listOf(
+                Triple(Joint.HIP_L, Joint.KNEE_L, Joint.ANKLE_L),
+                Triple(Joint.HIP_R, Joint.KNEE_R, Joint.ANKLE_R)
+            )) {
+                val midX = (pose[hip].x + pose[ankle].x) / 2f
+                assertTrue(
+                    "knee forward facing=$facing knee=${pose[knee].x} mid=$midX",
+                    (pose[knee].x - midX) * facing > 0f
+                )
+            }
+            for ((shoulder, elbow, wrist) in listOf(
+                Triple(Joint.SHOULDER_L, Joint.ELBOW_L, Joint.WRIST_L),
+                Triple(Joint.SHOULDER_R, Joint.ELBOW_R, Joint.WRIST_R)
+            )) {
+                val midX = (pose[shoulder].x + pose[wrist].x) / 2f
+                assertTrue(
+                    "elbow backward facing=$facing elbow=${pose[elbow].x} mid=$midX",
+                    (pose[elbow].x - midX) * facing < 0f
+                )
+            }
+        }
+    }
+
+    @Test
+    fun jointAnglesWithinLimitsStanding() {
+        val pose = standingPose()
+        fun bend(a: Joint, b: Joint, c: Joint): Float {
+            val v1 = (pose[a] - pose[b]).normalized()
+            val v2 = (pose[c] - pose[b]).normalized()
+            val interior = kotlin.math.acos(v1.dot(v2).clamp(-1f, 1f))
+            return (Math.PI - interior).toFloat()
+        }
+        val kneeL = bend(Joint.HIP_L, Joint.KNEE_L, Joint.ANKLE_L)
+        val kneeR = bend(Joint.HIP_R, Joint.KNEE_R, Joint.ANKLE_R)
+        assertTrue(kneeL in 0f..JointLimits.KNEE_BEND_MAX)
+        assertTrue(kneeR in 0f..JointLimits.KNEE_BEND_MAX)
+        val elbowL = bend(Joint.SHOULDER_L, Joint.ELBOW_L, Joint.WRIST_L)
+        val elbowR = bend(Joint.SHOULDER_R, Joint.ELBOW_R, Joint.WRIST_R)
+        assertTrue(elbowL in 0f..JointLimits.ELBOW_BEND_MAX)
+        assertTrue(elbowR in 0f..JointLimits.ELBOW_BEND_MAX)
+    }
+
+    @Test
+    fun walkingKneeBulgeStaysNatural() {
+        val motion = MotionEngine(300f)
+        var feet = Vec2(200f, 1000f)
+        repeat(180) { frame ->
+            feet += Vec2(3f, 0f)
+            val pose = motion.pose(
+                feet,
+                MotionInput(
+                    Behaviour.WALK, frame * 0.016f, frame * 0.016f,
+                    1f, 190f, grounded = true
+                ),
+                dt = 0.016f
+            )
+            // Side view: the passing knee legitimately overlaps the
+            // stance leg briefly. What must not happen is the old
+            // excessive knee bulge that made legs look broken/X.
+            val bulgeL = pose[Joint.KNEE_L].x - pose[Joint.ANKLE_L].x
+            val bulgeR = pose[Joint.KNEE_R].x - pose[Joint.ANKLE_R].x
+            assertTrue("knee bulge L frame $frame: $bulgeL", bulgeL < 300f * 0.16f)
+            assertTrue("knee bulge R frame $frame: $bulgeR", bulgeR < 300f * 0.16f)
+        }
+    }
+
+    @Test
+    fun defaultSizeSaneAndAlwaysOrange() {
+        assertTrue(LivingOverlay.DEFAULT_HEIGHT_DP in 90f..120f)
+        assertEquals(1f, Appearance().sizeScale, 0.001f)
+        assertEquals(1.25f, Appearance(sizeScale = 3f).clamped().sizeScale, 0.001f)
+        assertEquals(0.65f, Appearance(sizeScale = 0.1f).clamped().sizeScale, 0.001f)
+        assertEquals(
+            FigureColour.ORANGE,
+            Appearance(colour = FigureColour.BLACK).clamped().colour
+        )
+        val proportions = BodyProportions.forHeight(300f)
+        assertTrue("head not huge", proportions.headRadius < 300f * 0.105f)
+        assertTrue("legs about half", proportions.legLength in 140f..165f)
+    }
+
 }

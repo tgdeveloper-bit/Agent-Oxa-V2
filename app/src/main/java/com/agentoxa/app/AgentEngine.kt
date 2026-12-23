@@ -166,8 +166,7 @@ object AgentEngine {
 
             val outcome = execute(service, snapshot, action)
             history += "${action.describeForHistory()} -> $outcome"
-            log.add(0, "ধাপ $step: ${action.describeForHistory()} ($outcome)")
-            trimLog()
+            addLog("ধাপ $step: ${action.describeForHistory()} ($outcome)")
         }
         report("অনেক ধাপ হয়ে গেছে, তাই থামলাম। কাজটি আবার ছোট করে বলুন।")
     }
@@ -230,9 +229,18 @@ object AgentEngine {
 
     private fun report(messageBn: String) {
         statusBn.value = messageBn
-        log.add(0, messageBn)
-        trimLog()
+        // Same line again (e.g. pressing start with no proxy saved):
+        // do not spam the work log or repeat the speech.
+        if (!addLog(messageBn)) return
         Speech.speakBengali(messageBn)
+    }
+
+    /** Adds a log line unless it repeats the newest one. */
+    private fun addLog(message: String): Boolean {
+        if (log.firstOrNull() == message) return false
+        log.add(0, message)
+        trimLog()
+        return true
     }
 
     private fun trimLog() {
